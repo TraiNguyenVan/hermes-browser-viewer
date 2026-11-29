@@ -684,7 +684,10 @@ class Hub:
             if t == "context":
                 await c.send_json({"t": "context", "tab": tid, "request": m.get("request"), "url": url})
             elif url and url == m.get("url"):
-                await self.call("Target.createTarget", url=url, background=True)
+                try:
+                    await asyncio.wait_for(self.call("Target.createTarget", url=url, background=True), timeout=1.0)
+                except Exception:
+                    pass  # A sent CDP command cannot be undone if its reply is late.
         elif t == "focus":
             asyncio.create_task(self._report_focus(c, tid, sid))
 
@@ -897,6 +900,14 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     app["seen"] = time.time()
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
+    context_task = None
+
+    async def run_context(m):
+        try:
+            await hub.handle_input(client, m)
+        except Exception:
+            pass  # CDP may disconnect while the viewer remains open
+
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
@@ -917,6 +928,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "ack":
                 client.on_ack(int(num(m.get("f"))) & 0xFFFF)
             elif t == "view":
+                if context_task and not context_task.done():
+                    context_task.cancel()
                 client.view = "mosaic" if m.get("mode") == "mosaic" else "single"
                 pin = m.get("tab")
                 client.pin = pin if isinstance(pin, str) and pin in hub.tabs else None
@@ -925,9 +938,17 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
-            elif t in ("mouse", "key", "text", "reload", "focus", "context", "context_open"):
+            elif t in ("context", "context_open"):
+                if context_task and not context_task.done():
+                    context_task.cancel()
+                context_task = asyncio.create_task(run_context(m))
+            elif t in ("mouse", "key", "text", "reload", "focus"):
                 await hub.handle_input(client, m)
     finally:
+        if context_task:
+            context_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await context_task
         hub.clients.discard(client)
         sender.cancel()
         guard_task.cancel()
