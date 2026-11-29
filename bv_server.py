@@ -112,6 +112,7 @@ class Client:
     def __init__(self, ws: web.WebSocketResponse, hub: "Hub"):
         self.ws, self.hub = ws, hub
         self.view, self.pin, self.q = "single", None, "auto"
+        self.new_tab_id: Optional[str] = None
         self.auto_level = "med"
         self.pending: Dict[str, tuple] = {}     # tab id -> (w, h, jpeg): newest frame only
         self.inflight: Dict[int, float] = {}    # frame id -> monotonic send time
@@ -235,6 +236,8 @@ class Hub:
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
         self.br: Optional[aiohttp.ClientWebSocketResponse] = None
         self.clients: set = set()
+        self.viewer_new_urls: set = set()
+        self.viewer_new_tabs: set = set()
         self.tabs: Dict[str, Dict[str, Any]] = {}   # target id -> {url, title, idx}; creation order
         self.order: list = []                        # recency, newest last
         self.active: Optional[str] = None
@@ -380,7 +383,10 @@ class Hub:
             if is_page(info) and info["targetId"] not in self.tabs:
                 self._add_tab(info["targetId"], info.get("url", ""), info.get("title", ""))
                 self._activated = None
-                self._set_active(info["targetId"])
+                if info.get("url") in self.viewer_new_urls:
+                    self.viewer_new_tabs.add(info["targetId"])
+                else:
+                    self._set_active(info["targetId"])
                 self.tabs_dirty.set()
                 self.dirty.set()
         elif ev == "Target.targetInfoChanged":
@@ -396,10 +402,11 @@ class Hub:
             if url_changed or v["title"] != title:
                 v["url"], v["title"] = url, title
                 self.tabs_dirty.set()
-            if url_changed:
+            if url_changed and tid not in self.viewer_new_tabs:
                 self._set_active(tid)
         elif ev == "Target.targetDestroyed":
             tid = p["targetId"]
+            self.viewer_new_tabs.discard(tid)
             if tid in self.tabs:
                 self.tabs.pop(tid)
                 if tid in self.order:
@@ -889,10 +896,16 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 hub.dirty.set()
             elif t == "new_tab":
                 try:
-                    result = await hub.call("Target.createTarget", url="about:blank")
+                    marker = "about:blank#bv-" + secrets.token_hex(16)
+                    hub.viewer_new_urls.add(marker)
+                    try:
+                        result = await hub.call("Target.createTarget", url=marker, background=True)
+                    finally:
+                        hub.viewer_new_urls.discard(marker)
                     tid = result["targetId"]
-                    hub._add_tab(tid, "about:blank", "")
-                    hub._set_active(tid)
+                    hub.viewer_new_tabs.add(tid)
+                    client.new_tab_id = tid
+                    hub._add_tab(tid, marker, "")
                     client.view, client.pin = "single", tid
                     client.note_main(False)
                     hub.tabs_dirty.set()
@@ -903,22 +916,27 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     await client.send_json({"t": "action_error", "u": "Could not open a new tab"})
             elif t == "navigate":
                 tid, url = m.get("tab"), m.get("url")
-                if client.view != "single" or not isinstance(tid, str) or tid != client.main_tid() or tid not in hub.tabs:
-                    continue
-                if not isinstance(url, str) or len(url) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                if client.view != "single" or not isinstance(tid, str) or tid != client.main_tid() or tid != client.new_tab_id or tid not in hub.tabs:
+                    await client.send_json({"t": "action_error", "u": "Select the new tab before navigating"})
                     continue
                 try:
+                    if not isinstance(url, str) or len(url) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                        raise ValueError("invalid URL")
                     parsed = urlsplit(url)
                     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:
-                        continue
+                        raise ValueError("invalid URL")
                     _ = parsed.port
                     session = (await hub.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
                     try:
-                        await hub.call("Page.navigate", session, url=url)
+                        result = await hub.call("Page.navigate", session, url=url)
+                        if result.get("errorText"):
+                            raise ValueError("navigation failed")
                     finally:
                         await hub.call("Target.detachFromTarget", sessionId=session)
+                    client.new_tab_id = None
+                    await client.send_json({"t": "navigated", "tab": tid})
                 except Exception:
-                    await client.send_json({"t": "action_error", "u": "Could not navigate"})
+                    await client.send_json({"t": "action_error", "u": "Could not navigate; check the URL and try again"})
             elif t in ("mouse", "key", "text", "reload", "focus"):
                 await hub.handle_input(client, m)
     finally:

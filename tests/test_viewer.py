@@ -770,6 +770,39 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 403, "rotating must also drop the links that were not used yet")
 
     # ---------------------------------------------------------------- streaming + input
+    async def test_new_tab_does_not_switch_another_viewer(self):
+        async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as first, Viewer("t1") as second:
+            self.assertTrue(await until(lambda: first.active and second.active, 8))
+            await asyncio.sleep(1)
+            active = second.active
+            await first.send(t="new_tab")
+            self.assertTrue(await until(lambda: any(m.get("t") == "new_tab" for m in first.msgs), 8))
+            tid = next(m["tab"] for m in first.msgs if m.get("t") == "new_tab")
+            try:
+                await asyncio.sleep(1)
+                self.assertEqual(second.active, active)
+                await first.send(t="navigate", tab=tid, url=BASE + "/")
+                self.assertTrue(await until(lambda: any(m.get("t") == "navigated" for m in first.msgs), 8))
+                await asyncio.sleep(1)
+                self.assertEqual(second.active, active)
+                await second.view(tab=tid)
+                await second.send(t="navigate", tab=tid, url=BASE + "/form")
+                self.assertTrue(await until(lambda: any(m.get("t") == "action_error" for m in second.msgs), 8))
+            finally:
+                await b.close_tab(tid)
+
+    async def test_navigate_rejects_existing_tab(self):
+        async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:
+            tid = await b.new_tab("about:blank")
+            try:
+                self.assertTrue(await until(lambda: v.idx_of(tid) is not None, 8))
+                await v.view(tab=tid)
+                await v.send(t="navigate", tab=tid, url=BASE + "/")
+                await asyncio.sleep(.7)
+                self.assertEqual(next(t["url"] for t in v.tabs if t["id"] == tid), "about:blank")
+            finally:
+                await b.close_tab(tid)
+
     async def test_viewer_new_tab_can_navigate_and_rejects_unsafe_urls(self):
         async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:
             self.assertTrue(await until(lambda: v.tabs, 5))
@@ -784,7 +817,7 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 for url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,unsafe"):
                     await v.send(t="navigate", tab=tid, url=url)
                 await asyncio.sleep(.3)
-                self.assertEqual(next(t["url"] for t in v.tabs if t["id"] == tid), "about:blank")
+                self.assertTrue(next(t["url"] for t in v.tabs if t["id"] == tid).startswith("about:blank"))
                 await v.send(t="navigate", tab=tid, url="http://127.0.0.1:9391/")
                 self.assertTrue(await until(lambda: any(t["id"] == tid and t["url"].startswith(BASE) for t in v.tabs), 8))
             finally:

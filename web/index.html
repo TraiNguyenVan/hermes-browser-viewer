@@ -290,6 +290,8 @@ function onMsg(m) {
   } else if (m.t === 'new_tab') {
     pin = navTid = m.tab; autoPin = null; $('follow').checked = false; mode = 'single';
     sendView(); renderAll(); $('navform').hidden = false; $('navurl').value = ''; $('navurl').focus();
+  } else if (m.t === 'navigated') {
+    if (m.tab === navTid) { $('navform').hidden = true; navTid = null; }
   } else if (m.t === 'action_error') {
     alert(m.u);
   } else if (m.t === 'focus') {
@@ -371,18 +373,21 @@ async function onFrame(buf) {
 }
 
 // ---- controls
-$('newtab').onclick = () => send({t: 'new_tab'});
+$('newtab').onclick = () => {
+  if (navTid && curTid() === navTid && $('navform').hidden) { $('navform').hidden = false; $('navurl').focus(); return; }
+  send({t: 'new_tab'});
+};
 $('navcancel').onclick = () => { $('navform').hidden = true; };
 $('navform').onsubmit = e => {
   e.preventDefault();
   const url = $('navurl').value.trim();
   try {
     const parsed = new URL(url);
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error();
+    if (url.length > 2048 || /[\x00-\x1f\x7f]/.test(url) || !/^https?:\/\//i.test(url) || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error();
   } catch (_) { $('navurl').setCustomValidity('Enter an HTTP or HTTPS URL without credentials'); $('navurl').reportValidity(); return; }
   $('navurl').setCustomValidity('');
   if (mode !== 'single' || curTid() !== navTid) { alert('Select the new tab before navigating'); return; }
-  send({t: 'navigate', tab: navTid, url}); $('navform').hidden = true; navTid = null;
+  send({t: 'navigate', tab: navTid, url});
 };
 $('navurl').oninput = () => $('navurl').setCustomValidity('');
 $('inst').onchange = e => { INST = e.target.value; pin = null; tabs = []; manual = true; ws.close(); };
