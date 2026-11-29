@@ -786,15 +786,35 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                     if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
                         break
                     await asyncio.sleep(.15)
+                # Pin the fixture explicitly: another active target can otherwise receive the hit test.
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
                 await asyncio.sleep(bv_server.INPUT_QUIET + .5)
-                await dev.evaluate(vid, """(() => { let c=document.getElementById('main'), r=c.getBoundingClientRect();
-                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,button:2,clientX:r.left+10*r.width/1024,clientY:r.top+10*r.height/700})); })()""")
+                point = await dev.evaluate(vid, """(() => { const r=document.getElementById('main').getBoundingClientRect();
+                  return {x:r.left+10*r.width/1024,y:r.top+10*r.height/700}; })()""")
+                sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                try:
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mousePressed', button='right', buttons=2, clickCount=1, **point)
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mouseReleased', button='right', buttons=0, clickCount=1, **point)
+                finally:
+                    await dev.call('Target.detachFromTarget', sessionId=sid)
                 for _ in range(50):
                     if await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"):
                         break
                     await asyncio.sleep(.1)
-                self.assertTrue(await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"))
-                await dev.evaluate(vid, "document.querySelector('[role=menuitem][data-link]').click()")
+                self.assertTrue(await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"), await dev.evaluate(vid, "JSON.stringify({state:contextState,hidden:contextMenu.hidden,point:" + json.dumps(point) + ",hit:document.elementFromPoint(" + str(point['x']) + "," + str(point['y']) + ")?.outerHTML.slice(0,150),tab:tab(),cur:curTid()})"))
+                items = await dev.evaluate(vid, "[...document.querySelectorAll('[role=menuitem]')].filter(e=>e.getClientRects().length).map(e=>e.textContent)")
+                self.assertEqual(items, ['Open link in new tab', 'Copy link address', 'Reload'])
+                sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                try:
+                    if os.environ.get('BV_CONTEXT_SCREENSHOT'):
+                        import base64
+                        shot = await dev.call('Page.captureScreenshot', sid, format='png')
+                        Path(os.environ['BV_CONTEXT_SCREENSHOT']).write_bytes(base64.b64decode(shot['data']))
+                    pos = await dev.evaluate(vid, "(() => {const r=document.querySelector('[role=menuitem][data-link]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mousePressed', button='left', buttons=1, clickCount=1, **pos)
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mouseReleased', button='left', buttons=0, clickCount=1, **pos)
+                finally:
+                    await dev.call('Target.detachFromTarget', sessionId=sid)
                 found = False
                 for _ in range(50):
                     targets = await page.call("Target.getTargets")
