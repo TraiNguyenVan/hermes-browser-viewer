@@ -647,6 +647,31 @@ class Hub:
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
         elif t == "reload":
             await self.fire("Page.reload", sid)
+        elif t in ("context", "context_open") and not quiet:
+            # Never accept a URL from the viewer: resolve at the clicked page coordinate.
+            x, y = num(m.get("x")), num(m.get("y"))
+            expression = """(() => {
+              let e = document.elementFromPoint(%s, %s);
+              while (e && e.shadowRoot) { const inner = e.shadowRoot.elementFromPoint(%s, %s); if (!inner || inner === e) break; e = inner; }
+              const a = e && e.closest('a[href], area[href]');
+              return a ? a.href : '';
+            })()""" % (x, y, x, y)
+            try:
+                result = await self.call("Runtime.evaluate", sid, expression=expression, returnByValue=True)
+                url = result.get("result", {}).get("value", "")
+                from urllib.parse import urlsplit
+                parts = urlsplit(url) if isinstance(url, str) and len(url) <= 8192 else None
+                if not parts or parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+                    url = ""
+            except Exception:
+                url = ""
+            # The target can change while CDP is resolving the element.
+            if c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st or st.sid != sid:
+                return
+            if t == "context":
+                await c.send_json({"t": "context", "tab": tid, "request": m.get("request"), "url": url})
+            elif url and url == m.get("url"):
+                await self.call("Target.createTarget", url=url, background=True)
         elif t == "focus":
             asyncio.create_task(self._report_focus(c, tid, sid))
 
@@ -887,7 +912,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
-            elif t in ("mouse", "key", "text", "reload", "focus"):
+            elif t in ("mouse", "key", "text", "reload", "focus", "context", "context_open"):
                 await hub.handle_input(client, m)
     finally:
         hub.clients.discard(client)

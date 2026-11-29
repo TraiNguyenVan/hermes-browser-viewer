@@ -757,6 +757,57 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await b.close_tab(tid)
 
+    async def test_context_menu_in_real_viewer(self):
+        import bv_server
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            tid = await page.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'>Link</a></body>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                await asyncio.sleep(bv_server.INPUT_QUIET + .5)
+                await dev.evaluate(vid, """(() => { let c=document.getElementById('main'), r=c.getBoundingClientRect();
+                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,button:2,clientX:r.left+10*r.width/1024,clientY:r.top+10*r.height/700})); })()""")
+                for _ in range(50):
+                    if await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"))
+                await dev.evaluate(vid, "document.querySelector('[role=menuitem][data-link]').click()")
+                found = False
+                for _ in range(50):
+                    targets = await page.call("Target.getTargets")
+                    if any(t.get('url', '').startswith('https://example.com/path') for t in targets['targetInfos']):
+                        found = True
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(found)
+            finally:
+                targets = await page.call("Target.getTargets")
+                for target in targets['targetInfos']:
+                    if target.get('url', '').startswith('https://example.com/path'):
+                        await page.close_tab(target['targetId'])
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_link_lookup(self):
+        async with Cdp(self.inst["cdp"]) as b:
+            tid = await b.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'><span>Link</span></a></body>"))
+            try:
+                async with Viewer("t1") as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    import bv_server
+                    await asyncio.sleep(bv_server.INPUT_QUIET + 0.2)
+                    await v.send(t="context", tab=tid, x=10, y=10, request=1)
+                    answer = await until(lambda: next((m for m in v.msgs if m.get("t") == "context"), None), 5)
+                    self.assertTrue(answer)
+                    self.assertEqual(answer["url"], "https://example.com/path")
+            finally:
+                await b.close_tab(tid)
+
     async def test_focus_query_reports_whether_a_text_field_has_focus(self):
         async with Cdp(self.inst["cdp"]) as b:
             tid = await b.new_tab(FORM)

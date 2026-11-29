@@ -277,6 +277,11 @@ function onMsg(m) {
     tabs.forEach(t => idx2tid[t.idx] = t.id);
     if (pin && !tabs.some(t => t.id === pin)) { pin = autoPin = null; $('follow').checked = true; sendView(); }
     renderTabs(); renderGrid(); showUrl();
+  } else if (m.t === 'context') {
+    if (contextState && m.request === contextState.request && m.tab === tab() && mode === 'single') {
+      contextState.url = m.url || '';
+      contextMenu.querySelectorAll('[data-link]').forEach(b => b.hidden = !contextState.url);
+    }
   } else if (m.t === 'focus') {
     if (!m.editable && kbOn && m.tab === tab()) kbSet(false);
   } else if (m.t === 'err') {
@@ -447,7 +452,44 @@ main.addEventListener('touchend', e => {
   }
 }, {passive: false});
 main.addEventListener('touchcancel', () => { tp = null; pz = null; });
-main.addEventListener('contextmenu', e => e.preventDefault());
+// Right clicks are still forwarded to the remote page. Shift-right-click leaves its custom menu unobscured.
+const contextMenu = document.createElement('div');
+contextMenu.setAttribute('role', 'menu');
+contextMenu.style.cssText = 'position:fixed;z-index:9999;background:#222;color:white;border:1px solid #777;border-radius:6px;padding:4px;box-shadow:0 4px 18px #0008';
+contextMenu.hidden = true;
+contextMenu.innerHTML = '<button role="menuitem" data-link hidden>Open link in new tab</button><button role="menuitem" data-link hidden>Copy link address</button><button role="menuitem">Reload</button>';
+contextMenu.querySelectorAll('button').forEach(b => { b.style.cssText = 'display:block;width:100%;padding:8px;text-align:left;background:transparent;color:inherit;border:0;cursor:pointer'; });
+// Inline display must not override the hidden attribute.
+contextMenu.querySelectorAll('[data-link]').forEach(b => b.style.removeProperty('display'));
+document.body.appendChild(contextMenu);
+let contextState = null, contextSeq = 0;
+function closeContext() { contextMenu.hidden = true; contextState = null; }
+main.addEventListener('contextmenu', e => {
+  e.preventDefault(); closeContext();
+  if (e.shiftKey || mode !== 'single') return;
+  const p = pos(e); if (!p || !tab()) return;
+  touch();
+  contextState = {tab: tab(), ...p, request: ++contextSeq, url: ''};
+  contextMenu.querySelectorAll('[data-link]').forEach(b => b.hidden = true);
+  contextMenu.hidden = false;
+  contextMenu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - contextMenu.offsetWidth)) + 'px';
+  contextMenu.style.top = Math.max(0, Math.min(e.clientY, innerHeight - contextMenu.offsetHeight)) + 'px';
+  send({t: 'context', ...contextState});
+});
+contextMenu.addEventListener('click', async e => {
+  const b = e.target.closest('button'), s = contextState;
+  if (!b || !s || s.tab !== tab() || mode !== 'single') { closeContext(); return; }
+  const index = [...contextMenu.children].indexOf(b);
+  if (index === 0 && s.url) send({t: 'context_open', tab: s.tab, x: s.x, y: s.y, url: s.url});
+  if (index === 1 && s.url) {
+    try { await navigator.clipboard.writeText(s.url); }
+    catch (_) { window.prompt('Copy link address:', s.url); }
+  }
+  if (index === 2) send({t: 'reload', tab: s.tab});
+  closeContext();
+});
+document.addEventListener('mousedown', e => { if (!contextMenu.contains(e.target)) closeContext(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !contextMenu.hidden) { e.preventDefault(); closeContext(); main.focus({preventScroll:true}); } });
 const SP = {Enter: 13, Backspace: 8, Tab: 9, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34};
 const typing = e => mode === 'single' && !['SELECT', 'INPUT', 'BUTTON', 'TEXTAREA'].includes(e.target.tagName);
 // ---- soft keyboard (touch devices): a hidden textarea receives what the keyboard types and mirrors it to the page.
