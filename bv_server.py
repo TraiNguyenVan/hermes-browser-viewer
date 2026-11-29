@@ -611,14 +611,14 @@ class Hub:
         self._dispatch(st, cw, ch, jpg)
 
     # -- input (only into a tab this client is actively viewing in single mode)
-    async def handle_input(self, c: Client, m: Dict[str, Any]) -> None:
+    async def handle_input(self, c: Client, m: Dict[str, Any], authorized=None) -> None:
         tid = m.get("tab") if isinstance(m.get("tab"), str) else c.main_tid()
         st = self.streams.get(tid) if tid else None
         if not st or not st.sid or st.mode != "cast" or c.view != "single" or tid != c.main_tid():
             return
         t, sid = m.get("t"), st.sid
         quiet = time.monotonic() - c._main_at < INPUT_QUIET
-        if quiet and (t in ("key", "text", "reload") or (t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased"))):
+        if quiet and (t in ("key", "text", "reload", "back", "forward") or (t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased"))):
             return      # the window just switched tabs by itself: what the user typed was meant for the previous page
         if t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"):
             p: Dict[str, Any] = dict(type=m["type"], x=num(m.get("x")), y=num(m.get("y")))
@@ -645,6 +645,24 @@ class Hub:
             await self.fire("Input.dispatchKeyEvent", sid, **p)
         elif t == "text" and isinstance(m.get("text"), str):
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
+        elif t in ("history", "back", "forward"):
+            if m.get("tab") != tid:
+                return
+            try:
+                history = await self.call("Page.getNavigationHistory", sid)
+                if (c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st
+                        or st.sid != sid or st.mode != "cast" or (authorized and not authorized())):
+                    return
+                index, entries = history["currentIndex"], history["entries"]
+                if t == "history":
+                    await c.send_json({"t": "history", "tab": tid, "back": index > 0,
+                                       "forward": index + 1 < len(entries)})
+                else:
+                    dest = index + (-1 if t == "back" else 1)
+                    if 0 <= dest < len(entries):
+                        await self.fire("Page.navigateToHistoryEntry", sid, entryId=entries[dest]["id"])
+            except Exception:
+                return
         elif t == "reload":
             await self.fire("Page.reload", sid)
         elif t == "focus":
@@ -887,8 +905,15 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
-            elif t in ("mouse", "key", "text", "reload", "focus"):
-                await hub.handle_input(client, m)
+            elif t in ("mouse", "key", "text", "reload", "focus", "history", "back", "forward"):
+                try:
+                    if not _authed(request):
+                        await ws.close(code=4401, message=b"signed out")
+                        break
+                    await hub.handle_input(client, m, lambda: _authed(request))
+                except Exception:
+                    await ws.close(code=4401, message=b"signed out")
+                    break
     finally:
         hub.clients.discard(client)
         sender.cancel()
