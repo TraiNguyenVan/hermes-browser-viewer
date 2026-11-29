@@ -1,0 +1,105 @@
+import asyncio
+import unittest
+from unittest import mock
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+import bv_server
+
+
+class NavigationRace(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hub = bv_server.Hub('test', 'http://127.0.0.1:1')
+        for tid in ('A', 'B'):
+            self.hub._add_tab(tid, 'https://example.com', tid)
+            st = bv_server.Stream(self.hub, tid)
+            st.sid, st.level = 'sid-' + tid, 'med'
+            self.hub.streams[tid] = st
+        self.hub.active = 'A'
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+        self.token = 'secret'
+        self.fired = []
+        async def call(method, sid=None, **kwargs):
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return {'currentIndex': 1, 'entries': [{'id': 10}, {'id': 11}]}
+        async def fire(method, sid=None, **kwargs):
+            self.fired.append((method, sid, kwargs))
+        self.hub.call, self.hub.fire = call, fire
+        app = web.Application()
+        app['token_fn'] = lambda: self.token
+        app['cookie_name'] = 'test'
+        app['seen'] = 0
+        app.router.add_get('/ws', bv_server.ws_handler)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.session = aiohttp.ClientSession()
+        self.patches = [mock.patch.object(bv_server, 'get_hub', return_value=self.hub),
+                        mock.patch.object(bv_server.bv_core, 'load_instances', return_value={'test': {}})]
+        for patch in self.patches:
+            patch.start()
+        self.ws = await self.session.ws_connect(self.server.make_url('/ws?i=test'), headers={'X-BV-Token': 'secret'})
+        await self.ws.receive_json()
+        await self.ws.receive_json()
+
+    async def asyncTearDown(self):
+        self.release.set()
+        await self.ws.close()
+        await self.session.close()
+        await self.server.close()
+        for patch in self.patches:
+            patch.stop()
+        if self.hub._close_timer:
+            self.hub._close_timer.cancel()
+        await self.hub.http.close()
+
+    async def test_pending_navigation_does_not_block_view_or_input(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.ws.send_json({'t': 'view', 'mode': 'single', 'tab': 'B'})
+        await self.ws.send_json({'t': 'text', 'tab': 'B', 'text': 'hello'})
+        async def wait_input():
+            while not self.fired:
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(wait_input(), .5)
+        self.assertEqual(self.fired, [('Input.insertText', 'sid-B', {'text': 'hello'})])
+        self.release.set()
+        await asyncio.sleep(.1)
+        self.assertEqual(len(self.fired), 1)
+
+    async def test_poll_flood_is_bounded_and_input_remains_responsive(self):
+        await self.ws.send_json({'t': 'history', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        for _ in range(100):
+            await self.ws.send_json({'t': 'history', 'tab': 'A'})
+        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'ok'})
+        for _ in range(100):
+            if self.fired:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.fired, [('Input.insertText', 'sid-A', {'text': 'ok'})])
+
+    async def test_revoked_token_prevents_delayed_navigation(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        self.token = 'revoked'
+        self.release.set()
+        await asyncio.sleep(.1)
+        self.assertEqual(self.fired, [])
+
+    async def test_timeout_frees_poll_slot(self):
+        await self.ws.send_json({'t': 'history', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await asyncio.sleep(2.2)
+        await self.ws.send_json({'t': 'history', 'tab': 'A'})
+        for _ in range(100):
+            if self.calls == 2:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.calls, 2)

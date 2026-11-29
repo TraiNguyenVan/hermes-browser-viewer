@@ -877,6 +877,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     app["seen"] = time.time()
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
+    navigation_task = None
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
@@ -897,6 +898,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "ack":
                 client.on_ack(int(num(m.get("f"))) & 0xFFFF)
             elif t == "view":
+                if navigation_task and not navigation_task.done():
+                    navigation_task.cancel()
                 client.view = "mosaic" if m.get("mode") == "mosaic" else "single"
                 pin = m.get("tab")
                 client.pin = pin if isinstance(pin, str) and pin in hub.tabs else None
@@ -910,11 +913,28 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     if not _authed(request):
                         await ws.close(code=4401, message=b"signed out")
                         break
-                    await hub.handle_input(client, m, lambda: _authed(request))
+                    if t in ("history", "back", "forward"):
+                        # One outstanding query per window; polls never queue behind CDP.
+                        if navigation_task and not navigation_task.done():
+                            if t == "history":
+                                continue
+                            navigation_task.cancel()
+                        async def navigation(message=m):
+                            try:
+                                await asyncio.wait_for(hub.handle_input(client, message, lambda: _authed(request)), 2.0)
+                            except Exception:
+                                return
+                        navigation_task = asyncio.create_task(navigation())
+                    else:
+                        await hub.handle_input(client, m, lambda: _authed(request))
                 except Exception:
                     await ws.close(code=4401, message=b"signed out")
                     break
     finally:
+        if navigation_task:
+            navigation_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await navigation_task
         hub.clients.discard(client)
         sender.cancel()
         guard_task.cancel()
