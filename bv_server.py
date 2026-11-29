@@ -385,6 +385,7 @@ class Hub:
                 self._activated = None
                 if info.get("url") in self.viewer_new_urls:
                     self.viewer_new_tabs.add(info["targetId"])
+                    self.order.remove(info["targetId"])
                 else:
                     self._set_active(info["targetId"])
                 self.tabs_dirty.set()
@@ -910,6 +911,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     hub.viewer_new_tabs.add(tid)
                     client.new_tab_id = tid
                     hub._add_tab(tid, marker, "")
+                    if tid in hub.order:
+                        hub.order.remove(tid)
                     client.view, client.pin = "single", tid
                     client.note_main(False)
                     hub.tabs_dirty.set()
