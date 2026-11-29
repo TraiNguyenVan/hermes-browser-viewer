@@ -653,8 +653,13 @@ class Hub:
             expression = """(() => {
               let e = document.elementFromPoint(%s, %s);
               while (e && e.shadowRoot) { const inner = e.shadowRoot.elementFromPoint(%s, %s); if (!inner || inner === e) break; e = inner; }
-              const a = e && e.closest('a[href], area[href]');
-              return a ? a.href : '';
+              while (e) {
+                const a = e.closest('a[href], area[href]');
+                if (a) return a.href;
+                const root = e.getRootNode();
+                e = root && root.host;
+              }
+              return '';
             })()""" % (x, y, x, y)
             try:
                 result = await self.call("Runtime.evaluate", sid, expression=expression, returnByValue=True)

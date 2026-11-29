@@ -793,6 +793,67 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 await dev.close_tab(vid)
                 await page.close_tab(tid)
 
+    async def test_context_menu_reload_reaches_page(self):
+        import bv_server
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            tid = await page.new_tab(data_url("<script>window.name=String(Number(window.name||0)+1)</script>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .8)
+                self.assertEqual(await dev.evaluate(vid, 'curTid()'), tid)
+                before = await page.evaluate(tid, 'window.name')
+                await dev.evaluate(vid, """(() => { const c=document.getElementById('main'), r=c.getBoundingClientRect();
+                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,button:2,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); })()""")
+                await dev.evaluate(vid, "[...document.querySelectorAll('[role=menuitem]')].find(b=>b.textContent==='Reload').click()")
+                for _ in range(50):
+                    if await page.evaluate(tid, 'window.name') != before:
+                        break
+                    await asyncio.sleep(.1)
+                self.assertNotEqual(await page.evaluate(tid, 'window.name'), before)
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_open_rejects_forged_changed_and_unsafe_links(self):
+        import bv_server
+        async with Cdp(self.inst["cdp"]) as b:
+            tid = await b.new_tab(data_url("<body style='margin:0'><a id=a href='https://example.com/one'>Link</a></body>"))
+            try:
+                async with Viewer("t1") as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    await asyncio.sleep(bv_server.INPUT_QUIET + 0.2)
+                    before = {t['targetId'] for t in (await b.call('Target.getTargets'))['targetInfos']}
+                    await v.send(t='context_open', tab=tid, x=10, y=10, url='https://example.com/forged')
+                    await b.evaluate(tid, "document.querySelector('#a').href='javascript:alert(1)'")
+                    await v.send(t='context_open', tab=tid, x=10, y=10, url='javascript:alert(1)')
+                    await asyncio.sleep(0.5)
+                    after = {t['targetId'] for t in (await b.call('Target.getTargets'))['targetInfos']}
+                    self.assertEqual(before, after)
+            finally:
+                await b.close_tab(tid)
+
+    async def test_context_link_lookup_through_shadow_host_inside_anchor(self):
+        import bv_server
+        html = "<body style='margin:0'><a href='https://example.com/path'><span id=h></span></a><script>h.attachShadow({mode:'open'}).innerHTML='<span>Link</span>'</script></body>"
+        async with Cdp(self.inst['cdp']) as b:
+            tid = await b.new_tab(data_url(html))
+            try:
+                async with Viewer('t1') as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    await asyncio.sleep(bv_server.INPUT_QUIET + .2)
+                    await v.send(t='context', tab=tid, x=10, y=10, request=77)
+                    answer = await until(lambda: next((m for m in v.msgs if m.get('t') == 'context' and m.get('request') == 77), None), 5)
+                    self.assertTrue(answer)
+                    self.assertEqual(answer['url'], 'https://example.com/path')
+            finally:
+                await b.close_tab(tid)
+
     async def test_context_link_lookup(self):
         async with Cdp(self.inst["cdp"]) as b:
             tid = await b.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'><span>Link</span></a></body>"))
