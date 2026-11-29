@@ -878,6 +878,24 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
     navigation_task = None
+    navigation_queue = asyncio.Queue(maxsize=32)
+
+    async def navigation():
+        while not navigation_queue.empty():
+            message = navigation_queue.get_nowait()
+            try:
+                await asyncio.wait_for(hub.handle_input(client, message, lambda: _authed(request)), 2.0)
+            except Exception:
+                pass
+
+    def cancel_navigation():
+        nonlocal navigation_task
+        if navigation_task and not navigation_task.done():
+            navigation_task.cancel()
+        navigation_task = None
+        while not navigation_queue.empty():
+            navigation_queue.get_nowait()
+
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
@@ -898,11 +916,13 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "ack":
                 client.on_ack(int(num(m.get("f"))) & 0xFFFF)
             elif t == "view":
-                if navigation_task and not navigation_task.done():
-                    navigation_task.cancel()
+                old_view, old_tid = client.view, client.main_tid()
                 client.view = "mosaic" if m.get("mode") == "mosaic" else "single"
                 pin = m.get("tab")
                 client.pin = pin if isinstance(pin, str) and pin in hub.tabs else None
+                if (navigation_task and not navigation_task.done()
+                        and (client.view != old_view or client.main_tid() != old_tid)):
+                    cancel_navigation()
                 q = m.get("q")
                 client.q = q if q in ("low", "med", "high") else "auto"
                 client.note_main(False)
@@ -914,17 +934,14 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                         await ws.close(code=4401, message=b"signed out")
                         break
                     if t in ("history", "back", "forward"):
-                        # One outstanding query per window; polls never queue behind CDP.
-                        if navigation_task and not navigation_task.done():
-                            if t == "history":
-                                continue
-                            navigation_task.cancel()
-                        async def navigation(message=m):
-                            try:
-                                await asyncio.wait_for(hub.handle_input(client, message, lambda: _authed(request)), 2.0)
-                            except Exception:
-                                return
-                        navigation_task = asyncio.create_task(navigation())
+                        # Polls do not queue; commands execute serially without blocking input.
+                        if t == "history" and navigation_task and not navigation_task.done():
+                            continue
+                        if navigation_queue.full():
+                            continue
+                        navigation_queue.put_nowait(m)
+                        if not navigation_task or navigation_task.done():
+                            navigation_task = asyncio.create_task(navigation())
                     else:
                         await hub.handle_input(client, m, lambda: _authed(request))
                 except Exception:

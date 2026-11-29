@@ -72,6 +72,55 @@ class NavigationRace(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.1)
         self.assertEqual(len(self.fired), 1)
 
+    async def test_tab_change_cancels_queued_commands(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await self.ws.send_json({'t': 'view', 'mode': 'single', 'tab': 'B'})
+        await self.ws.send_json({'t': 'text', 'tab': 'B', 'text': 'marker'})
+        for _ in range(100):
+            if self.fired:
+                break
+            await asyncio.sleep(.01)
+        self.release.set()
+        await asyncio.sleep(.1)
+        self.assertEqual(self.fired, [('Input.insertText', 'sid-B', {'text': 'marker'})])
+        self.assertEqual(self.calls, 1)
+
+    async def test_same_tab_pin_update_does_not_cancel_navigation(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.ws.send_json({'t': 'view', 'mode': 'single', 'tab': 'A'})
+        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'marker'})
+        async def wait_marker():
+            while not self.fired:
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(wait_marker(), 1)
+        self.release.set()
+        for _ in range(100):
+            if len(self.fired) == 2:
+                break
+            await asyncio.sleep(.01)
+        self.assertIn(('Page.navigateToHistoryEntry', 'sid-A', {'entryId': 10}), self.fired)
+
+    async def test_consecutive_navigation_commands_are_processed_in_order(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'marker'})
+        for _ in range(100):
+            if self.fired:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.fired, [('Input.insertText', 'sid-A', {'text': 'marker'})])
+        self.release.set()
+        for _ in range(100):
+            if len(self.fired) == 3:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.fired[1:], [('Page.navigateToHistoryEntry', 'sid-A', {'entryId': 10})] * 2)
+        self.assertEqual(self.calls, 2)
+
     async def test_poll_flood_is_bounded_and_input_remains_responsive(self):
         await self.ws.send_json({'t': 'history', 'tab': 'A'})
         await asyncio.wait_for(self.started.wait(), 1)
