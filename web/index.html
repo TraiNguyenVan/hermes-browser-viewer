@@ -110,6 +110,11 @@ svg.chev{position:absolute;right:14px;top:50%;width:14px;height:14px;margin-top:
 #info svg.i{width:16px;height:16px;display:none}
 #url{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13.5px;letter-spacing:.005em}
 #url b{font-weight:500;color:var(--on-surface)}
+#newtab{font-size:22px;flex:none}
+body:has(#navform:not([hidden])){grid-template-rows:auto auto auto minmax(0,1fr)}
+#navform:not([hidden]){display:flex;gap:8px;margin:0 16px 10px}
+#navurl{flex:1;min-width:0;padding:8px;border-radius:8px;border:1px solid var(--on-variant);background:var(--surface-c);color:var(--on-surface)}
+#navform button{padding:8px 12px;cursor:pointer}
 body[data-conn=on] #info:not([data-scheme]) .web,body[data-conn=on] #info[data-scheme=http] .web,body[data-conn=on] #info[data-scheme=https] .lock,
 body[data-conn=wait] .web,body[data-conn=retry] .spin,body[data-conn=off] .off,body[data-conn=out] .out,body[data-conn=err] .err{display:block!important}
 body:not([data-conn=on]) #url::first-letter{text-transform:uppercase}
@@ -162,7 +167,10 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
   .who{grid-area:who;margin:calc(10px + env(safe-area-inset-top)) 0 0 calc(12px + env(safe-area-inset-left))}
   .who select{max-width:34vw}
   #info{grid-area:info;height:40px;margin:calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 0 8px;padding:0 14px 0 12px}
-  #tabs{grid-area:tabs;padding:8px 12px 0;mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent)}
+  #newtab{grid-area:tabs;justify-self:end;align-self:center;z-index:2;margin:8px 12px 0 0}
+  body:has(#navform:not([hidden])){grid-template-rows:auto auto auto minmax(0,1fr);grid-template-areas:"who info" "tabs tabs" "nav nav" "stage stage"}
+  #navform{grid-area:nav;margin:8px 12px}
+  #tabs{grid-area:tabs;padding:8px 60px 0 12px;mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent)}
   #stage{grid-area:stage;padding:10px 8px calc(84px + env(safe-area-inset-bottom))}
   #main{border-radius:12px}
   #grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
@@ -205,6 +213,7 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
     <svg class="i chev" aria-hidden="true"><use href="#i-caret"/></svg>
   </div>
   <div id="tabs"></div>
+  <button id="newtab" class="btn ic" title="New tab" aria-label="New tab">+</button>
   <div id="ctl">
     <label class="btn tog" title="follow the tab the agent is working on"><input type="checkbox" id="follow" checked><svg class="i" aria-hidden="true"><use href="#i-follow"/></svg><span class="lbl">Follow</span></label>
     <button id="kbd" class="btn ic" title="keyboard" aria-label="keyboard" aria-pressed="false" hidden><svg class="i" aria-hidden="true"><use href="#i-kbd"/></svg></button>
@@ -217,6 +226,7 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
   </div>
 </div>
 <div id="info" role="status"><svg class="i lock" aria-hidden="true"><use href="#i-lock"/></svg><svg class="i web" aria-hidden="true"><use href="#i-globe"/></svg><svg class="i spin" aria-hidden="true"><use href="#i-notch"/></svg><svg class="i off" aria-hidden="true"><use href="#i-nosignal"/></svg><svg class="i out" aria-hidden="true"><use href="#i-unlink"/></svg><svg class="i err" aria-hidden="true"><use href="#i-warn"/></svg><span id="url"></span></div>
+<form id="navform" hidden><input id="navurl" type="url" placeholder="https://example.com" aria-label="Page URL" autocomplete="off" required><button class="btn" type="submit">Go</button><button class="btn" type="button" id="navcancel">Cancel</button></form>
 <textarea id="kb" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-hidden="true" tabindex="-1"></textarea>
 <form id="pastebox" hidden autocomplete="off"><input id="pastein" type="password" aria-label="paste" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send"><button id="pastego" class="btn" type="submit">Send</button></form>
 <div id="stage"><canvas id="main" tabindex="0" width="640" height="400"></canvas><div id="grid" hidden></div></div>
@@ -237,7 +247,7 @@ const conn = s => { document.body.dataset.conn = s; $('st').title = $('st').aria
 const signedOut = () => { conn('out'); $('url').textContent = 'not signed in: this link has expired or was already used. Ask for a new one (hermes browser-viewer link).'; };
 let INST = P.get('i') || '', ws = null, retry = 0, manual = false;
 let tabs = [], active = null, pin = null, mode = 'single', qual = 'auto', autoPin = null, autoTimer = 0;
-let idx2tid = {}, cssW = 1280, cssH = 800;
+let idx2tid = {}, cssW = 1280, cssH = 800, navTid = null;
 const main = $('main'), mx = main.getContext('2d'), grid = $('grid'), cells = {};
 
 const curTid = () => (pin && tabs.some(t => t.id === pin)) ? pin : active;
@@ -277,6 +287,11 @@ function onMsg(m) {
     tabs.forEach(t => idx2tid[t.idx] = t.id);
     if (pin && !tabs.some(t => t.id === pin)) { pin = autoPin = null; $('follow').checked = true; sendView(); }
     renderTabs(); renderGrid(); showUrl();
+  } else if (m.t === 'new_tab') {
+    pin = navTid = m.tab; autoPin = null; $('follow').checked = false; mode = 'single';
+    sendView(); renderAll(); $('navform').hidden = false; $('navurl').value = ''; $('navurl').focus();
+  } else if (m.t === 'action_error') {
+    alert(m.u);
   } else if (m.t === 'focus') {
     if (!m.editable && kbOn && m.tab === tab()) kbSet(false);
   } else if (m.t === 'err') {
@@ -356,6 +371,20 @@ async function onFrame(buf) {
 }
 
 // ---- controls
+$('newtab').onclick = () => send({t: 'new_tab'});
+$('navcancel').onclick = () => { $('navform').hidden = true; };
+$('navform').onsubmit = e => {
+  e.preventDefault();
+  const url = $('navurl').value.trim();
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error();
+  } catch (_) { $('navurl').setCustomValidity('Enter an HTTP or HTTPS URL without credentials'); $('navurl').reportValidity(); return; }
+  $('navurl').setCustomValidity('');
+  if (mode !== 'single' || curTid() !== navTid) { alert('Select the new tab before navigating'); return; }
+  send({t: 'navigate', tab: navTid, url}); $('navform').hidden = true; navTid = null;
+};
+$('navurl').oninput = () => $('navurl').setCustomValidity('');
 $('inst').onchange = e => { INST = e.target.value; pin = null; tabs = []; manual = true; ws.close(); };
 $('follow').onchange = e => { autoPin = null; if (e.target.checked) { pin = null; sendView(); renderAll(); } else { pin = curTid(); sendView(); } };
 $('mosaic').onclick = () => { mode = mode === 'single' ? 'mosaic' : 'single'; sendView(); renderAll(); };

@@ -30,7 +30,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from typing import Any, Dict, Optional
 
 import aiohttp
@@ -887,6 +887,38 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
+            elif t == "new_tab":
+                try:
+                    result = await hub.call("Target.createTarget", url="about:blank")
+                    tid = result["targetId"]
+                    hub._add_tab(tid, "about:blank", "")
+                    hub._set_active(tid)
+                    client.view, client.pin = "single", tid
+                    client.note_main(False)
+                    hub.tabs_dirty.set()
+                    hub.dirty.set()
+                    await client.send_json(hub.tabs_msg())
+                    await client.send_json({"t": "new_tab", "tab": tid})
+                except Exception:
+                    await client.send_json({"t": "action_error", "u": "Could not open a new tab"})
+            elif t == "navigate":
+                tid, url = m.get("tab"), m.get("url")
+                if client.view != "single" or not isinstance(tid, str) or tid != client.main_tid() or tid not in hub.tabs:
+                    continue
+                if not isinstance(url, str) or len(url) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                    continue
+                try:
+                    parsed = urlsplit(url)
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+                        continue
+                    _ = parsed.port
+                    session = (await hub.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
+                    try:
+                        await hub.call("Page.navigate", session, url=url)
+                    finally:
+                        await hub.call("Target.detachFromTarget", sessionId=session)
+                except Exception:
+                    await client.send_json({"t": "action_error", "u": "Could not navigate"})
             elif t in ("mouse", "key", "text", "reload", "focus"):
                 await hub.handle_input(client, m)
     finally:

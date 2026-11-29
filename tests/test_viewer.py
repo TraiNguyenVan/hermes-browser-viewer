@@ -528,6 +528,45 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await b.close_tab(tid)
 
+    async def test_new_tab_button_in_real_viewer(self):
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            vid = await dev.new_tab(link)
+            created = None
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.body.dataset.conn === 'on'"):
+                        break
+                    await asyncio.sleep(.1)
+                before = {t["id"] for t in bv_core.cdp_tabs(self.inst["cdp"])}
+                await dev.evaluate(vid, "document.getElementById('newtab').click()")
+                for _ in range(80):
+                    if await dev.evaluate(vid, "!document.getElementById('navform').hidden"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(await dev.evaluate(vid, "!document.getElementById('navform').hidden"))
+                self.assertFalse(await dev.evaluate(vid, "document.getElementById('follow').checked"))
+                created_set = {t["id"] for t in bv_core.cdp_tabs(self.inst["cdp"])} - before
+                self.assertEqual(len(created_set), 1)
+                created = created_set.pop()
+                if os.getenv("BV_SCREENSHOT"):
+                    sid = (await dev.call("Target.attachToTarget", targetId=vid, flatten=True))["sessionId"]
+                    try:
+                        self._save_screenshot(await dev.call("Page.captureScreenshot", sid, format="png"))
+                    finally:
+                        await dev.call("Target.detachFromTarget", sessionId=sid)
+                await dev.evaluate(vid, "document.getElementById('navurl').value='http://127.0.0.1:9391/'; document.getElementById('navform').requestSubmit()")
+                self.assertTrue(await until(lambda: any(t["id"] == created and t["url"].startswith(BASE) for t in bv_core.cdp_tabs(self.inst["cdp"])), 8))
+            finally:
+                if created:
+                    await page.close_tab(created)
+                await dev.close_tab(vid)
+
+    @staticmethod
+    def _save_screenshot(result):
+        import base64
+        Path(os.environ["BV_SCREENSHOT"]).write_bytes(base64.b64decode(result["data"]))
+
     async def test_paste_button_falls_back_to_a_masked_field_that_reaches_the_page(self):
         import bv_server
         (link,) = bv_core.links("t1")
@@ -731,6 +770,26 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 403, "rotating must also drop the links that were not used yet")
 
     # ---------------------------------------------------------------- streaming + input
+    async def test_viewer_new_tab_can_navigate_and_rejects_unsafe_urls(self):
+        async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:
+            self.assertTrue(await until(lambda: v.tabs, 5))
+            before = {t["id"] for t in v.tabs}
+            await v.send(t="new_tab")
+            self.assertTrue(await until(lambda: any(m.get("t") == "new_tab" for m in v.msgs), 8))
+            tid = next(m["tab"] for m in v.msgs if m.get("t") == "new_tab")
+            self.assertNotIn(tid, before)
+            try:
+                self.assertTrue(await until(lambda: v.idx_of(tid) is not None, 5))
+                await v.view(tab=tid)
+                for url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,unsafe"):
+                    await v.send(t="navigate", tab=tid, url=url)
+                await asyncio.sleep(.3)
+                self.assertEqual(next(t["url"] for t in v.tabs if t["id"] == tid), "about:blank")
+                await v.send(t="navigate", tab=tid, url="http://127.0.0.1:9391/")
+                self.assertTrue(await until(lambda: any(t["id"] == tid and t["url"].startswith(BASE) for t in v.tabs), 8))
+            finally:
+                await b.close_tab(tid)
+
     async def test_stream_frames_and_input(self):
         async with Cdp(self.inst["cdp"]) as b:
             tid = await b.new_tab(FORM)
