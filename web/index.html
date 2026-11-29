@@ -281,6 +281,7 @@ function onMsg(m) {
     if (contextState && m.request === contextState.request && m.tab === tab() && mode === 'single') {
       contextState.url = m.url || '';
       contextMenu.querySelectorAll('[data-link]').forEach(b => b.hidden = !contextState.url);
+      positionContext();
     }
   } else if (m.t === 'focus') {
     if (!m.editable && kbOn && m.tab === tab()) kbSet(false);
@@ -462,18 +463,22 @@ contextMenu.querySelectorAll('button').forEach(b => { b.style.cssText = 'display
 // Inline display must not override the hidden attribute.
 contextMenu.querySelectorAll('[data-link]').forEach(b => b.style.removeProperty('display'));
 document.body.appendChild(contextMenu);
-let contextState = null, contextSeq = 0;
+let contextState = null, contextSeq = 0, contextEscape = false;
 function closeContext() { contextMenu.hidden = true; contextState = null; }
+function positionContext() {
+  if (!contextState || contextMenu.hidden) return;
+  contextMenu.style.left = Math.max(0, Math.min(contextState.clientX, innerWidth - contextMenu.offsetWidth)) + 'px';
+  contextMenu.style.top = Math.max(0, Math.min(contextState.clientY, innerHeight - contextMenu.offsetHeight)) + 'px';
+}
 main.addEventListener('contextmenu', e => {
   e.preventDefault(); closeContext();
   if (e.shiftKey || mode !== 'single') return;
   const p = pos(e); if (!p || !tab()) return;
   touch();
-  contextState = {tab: tab(), ...p, request: ++contextSeq, url: ''};
+  contextState = {tab: tab(), ...p, request: ++contextSeq, url: '', clientX: e.clientX, clientY: e.clientY};
   contextMenu.querySelectorAll('[data-link]').forEach(b => b.hidden = true);
   contextMenu.hidden = false;
-  contextMenu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - contextMenu.offsetWidth)) + 'px';
-  contextMenu.style.top = Math.max(0, Math.min(e.clientY, innerHeight - contextMenu.offsetHeight)) + 'px';
+  positionContext();
   send({t: 'context', ...contextState});
 });
 contextMenu.addEventListener('click', async e => {
@@ -483,13 +488,21 @@ contextMenu.addEventListener('click', async e => {
   if (index === 0 && s.url) send({t: 'context_open', tab: s.tab, x: s.x, y: s.y, url: s.url});
   if (index === 1 && s.url) {
     try { await navigator.clipboard.writeText(s.url); }
-    catch (_) { window.prompt('Copy link address:', s.url); }
+    catch (_) { if (contextState === s) window.prompt('Copy link address:', s.url); }
   }
   if (index === 2) send({t: 'reload', tab: s.tab});
-  closeContext();
+  if (contextState === s) closeContext();
 });
 document.addEventListener('mousedown', e => { if (!contextMenu.contains(e.target)) closeContext(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !contextMenu.hidden) { e.preventDefault(); closeContext(); main.focus({preventScroll:true}); } });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && (!contextMenu.hidden || contextEscape)) {
+    contextEscape = true; e.preventDefault(); e.stopImmediatePropagation(); closeContext(); main.focus({preventScroll:true});
+  }
+}, true);
+document.addEventListener('keyup', e => {
+  if (e.key === 'Escape' && contextEscape) { contextEscape = false; e.preventDefault(); e.stopImmediatePropagation(); }
+}, true);
+window.addEventListener('blur', () => { contextEscape = false; });
 const SP = {Enter: 13, Backspace: 8, Tab: 9, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34};
 const typing = e => mode === 'single' && !['SELECT', 'INPUT', 'BUTTON', 'TEXTAREA'].includes(e.target.tagName);
 // ---- soft keyboard (touch devices): a hidden textarea receives what the keyboard types and mirrors it to the page.

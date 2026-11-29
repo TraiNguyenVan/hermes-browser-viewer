@@ -71,6 +71,24 @@ NOISE = data_url("<body style='margin:0'><canvas id=c width=1100 height=700></ca
                  "x.fillRect(Math.random()*1100,Math.random()*700,30,30)}requestAnimationFrame(f)})()</script>")
 
 
+class ContextTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_resolution_times_out_and_fails_closed(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        async def stalled(*args, **kwargs):
+            await asyncio.sleep(10)
+        hub.call = stalled
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+        started = time.monotonic()
+        await hub.handle_input(client, {'t': 'context', 'tab': 'tab', 'x': 1, 'y': 1, 'request': 42})
+        self.assertLess(time.monotonic() - started, 1.5)
+        client.send_json.assert_awaited_once_with({'t': 'context', 'tab': 'tab', 'request': 42, 'url': ''})
+
+
 class Cdp:
     """Minimal browser-level CDP client used by the tests to drive the page like an agent would."""
 
@@ -761,7 +779,7 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
         import bv_server
         (link,) = bv_core.links("t1")
         async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
-            tid = await page.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'>Link</a></body>"))
+            tid = await page.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'>Link</a><script>document.elementFromPoint=()=>null</script></body>"))
             vid = await dev.new_tab(link)
             try:
                 for _ in range(80):
@@ -790,6 +808,39 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 for target in targets['targetInfos']:
                     if target.get('url', '').startswith('https://example.com/path'):
                         await page.close_tab(target['targetId'])
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_menu_dismissal_position_and_clipboard_race(self):
+        import bv_server
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            tid = await page.new_tab(data_url("<script>window.keys=[];onkeydown=e=>keys.push('down:'+e.key);onkeyup=e=>keys.push('up:'+e.key)</script>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .5)
+                await dev.evaluate(vid, """(() => { const c=document.getElementById('main'), r=c.getBoundingClientRect();
+                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:r.right-1,clientY:r.bottom-1}));
+                  onMsg({t:'context',request:contextState.request,tab:tab(),url:'https://example.com/'});
+                })()""")
+                self.assertTrue(await dev.evaluate(vid, "(() => {let r=contextMenu.getBoundingClientRect();return r.bottom<=innerHeight && r.right<=innerWidth})()"))
+                await dev.evaluate(vid, "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));document.dispatchEvent(new KeyboardEvent('keyup',{key:'Escape',bubbles:true}))")
+                await asyncio.sleep(.2)
+                self.assertEqual(await page.evaluate(tid, 'window.keys'), [])
+                self.assertTrue(await dev.evaluate(vid, 'contextMenu.hidden'))
+                await dev.evaluate(vid, """(() => {let c=document.getElementById('main'),r=c.getBoundingClientRect();
+                  window.openMenu=()=>c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:r.left+10,clientY:r.top+10}));
+                  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>new Promise(resolve=>window.finishCopy=resolve)}});
+                  openMenu(); onMsg({t:'context',request:contextState.request,tab:tab(),url:'https://example.com/'});
+                  contextMenu.children[1].click(); openMenu(); finishCopy(); })()""")
+                await asyncio.sleep(.2)
+                self.assertFalse(await dev.evaluate(vid, 'contextMenu.hidden'))
+            finally:
                 await dev.close_tab(vid)
                 await page.close_tab(tid)
 

@@ -662,7 +662,15 @@ class Hub:
               return '';
             })()""" % (x, y, x, y)
             try:
-                result = await self.call("Runtime.evaluate", sid, expression=expression, returnByValue=True)
+                async def resolve():
+                    tree = await self.call("Page.getFrameTree", sid)
+                    frame = tree["frameTree"]["frame"]["id"]
+                    world = await self.call("Page.createIsolatedWorld", sid, frameId=frame,
+                                            worldName="browser-viewer-context")
+                    return await self.call("Runtime.evaluate", sid, expression=expression,
+                                           contextId=world["executionContextId"], returnByValue=True,
+                                           timeout=500)
+                result = await asyncio.wait_for(resolve(), timeout=1.0)
                 url = result.get("result", {}).get("value", "")
                 from urllib.parse import urlsplit
                 parts = urlsplit(url) if isinstance(url, str) and len(url) <= 8192 else None
