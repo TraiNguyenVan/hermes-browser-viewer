@@ -24,6 +24,9 @@ class NavigationRace(unittest.IsolatedAsyncioTestCase):
         self.token = 'secret'
         self.fired = []
         async def call(method, sid=None, **kwargs):
+            if method == 'Page.navigateToHistoryEntry':
+                self.fired.append((method, sid, kwargs))
+                return {}
             self.calls += 1
             self.started.set()
             await self.release.wait()
@@ -91,11 +94,6 @@ class NavigationRace(unittest.IsolatedAsyncioTestCase):
         await self.ws.send_json({'t': 'back', 'tab': 'A'})
         await asyncio.wait_for(self.started.wait(), 1)
         await self.ws.send_json({'t': 'view', 'mode': 'single', 'tab': 'A'})
-        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'marker'})
-        async def wait_marker():
-            while not self.fired:
-                await asyncio.sleep(.01)
-        await asyncio.wait_for(wait_marker(), 1)
         self.release.set()
         for _ in range(100):
             if len(self.fired) == 2:
@@ -104,22 +102,63 @@ class NavigationRace(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('Page.navigateToHistoryEntry', 'sid-A', {'entryId': 10}), self.fired)
 
     async def test_consecutive_navigation_commands_are_processed_in_order(self):
+        index = 2
+        entries = [{'id': 10}, {'id': 11}, {'id': 12}]
+        async def call(method, sid=None, **kwargs):
+            nonlocal index
+            if method == 'Page.getNavigationHistory':
+                return {'currentIndex': index, 'entries': entries}
+            if method == 'Page.navigateToHistoryEntry':
+                await asyncio.sleep(.05)
+                index = next(i for i, e in enumerate(entries) if e['id'] == kwargs['entryId'])
+                self.fired.append(kwargs['entryId'])
+                return {}
+            raise AssertionError(method)
+        self.hub.call = call
         await self.ws.send_json({'t': 'back', 'tab': 'A'})
-        await asyncio.wait_for(self.started.wait(), 1)
         await self.ws.send_json({'t': 'back', 'tab': 'A'})
-        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'marker'})
         for _ in range(100):
-            if self.fired:
+            if len(self.fired) == 2:
                 break
             await asyncio.sleep(.01)
-        self.assertEqual(self.fired, [('Input.insertText', 'sid-A', {'text': 'marker'})])
+        self.assertEqual(self.fired, [11, 10])
+
+    async def test_involuntary_tab_round_trip_cancels_old_navigation(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        self.hub.active = 'B'
+        for c in self.hub.clients:
+            c.note_main()
+        self.hub.active = 'A'
+        for c in self.hub.clients:
+            c.note_main()
+        self.release.set()
+        await asyncio.sleep(.1)
+        self.assertEqual(self.fired, [])
+
+    async def test_actions_wait_for_pending_navigation(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.ws.send_json({'t': 'reload', 'tab': 'A'})
+        await self.ws.send_json({'t': 'text', 'tab': 'A', 'text': 'after'})
+        await asyncio.sleep(.05)
+        self.assertEqual(self.fired, [])
         self.release.set()
         for _ in range(100):
             if len(self.fired) == 3:
                 break
             await asyncio.sleep(.01)
-        self.assertEqual(self.fired[1:], [('Page.navigateToHistoryEntry', 'sid-A', {'entryId': 10})] * 2)
-        self.assertEqual(self.calls, 2)
+        self.assertEqual([x[0] for x in self.fired],
+                         ['Page.navigateToHistoryEntry', 'Page.reload', 'Input.insertText'])
+
+    async def test_queue_overflow_reports_rejection(self):
+        await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        await asyncio.wait_for(self.started.wait(), 1)
+        for _ in range(33):
+            await self.ws.send_json({'t': 'back', 'tab': 'A'})
+        message = await asyncio.wait_for(self.ws.receive_json(), 1)
+        self.assertEqual(message['t'], 'err')
+        self.assertIn('queue full', message['u'])
 
     async def test_poll_flood_is_bounded_and_input_remains_responsive(self):
         await self.ws.send_json({'t': 'history', 'tab': 'A'})

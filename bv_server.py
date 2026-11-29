@@ -126,12 +126,14 @@ class Client:
         self.opened = time.time()
         self._main: Optional[str] = None
         self._main_at = 0.0
+        self._main_generation = 0
 
     def note_main(self, involuntary: bool = True) -> None:
         """Track the tab this window shows. A change the user did not ask for (agent opened a tab) opens a quiet period."""
         m = self.main_tid() if self.view == "single" else None
         if m != self._main:
             self._main = m
+            self._main_generation += 1
             if involuntary:
                 self._main_at = time.monotonic()
 
@@ -646,11 +648,12 @@ class Hub:
         elif t == "text" and isinstance(m.get("text"), str):
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
         elif t in ("history", "back", "forward"):
+            generation = c._main_generation
             if m.get("tab") != tid:
                 return
             try:
                 history = await self.call("Page.getNavigationHistory", sid)
-                if (c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st
+                if (c._main_generation != generation or c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st
                         or st.sid != sid or st.mode != "cast" or (authorized and not authorized())):
                     return
                 index, entries = history["currentIndex"], history["entries"]
@@ -660,7 +663,7 @@ class Hub:
                 else:
                     dest = index + (-1 if t == "back" else 1)
                     if 0 <= dest < len(entries):
-                        await self.fire("Page.navigateToHistoryEntry", sid, entryId=entries[dest]["id"])
+                        await self.call("Page.navigateToHistoryEntry", sid, entryId=entries[dest]["id"])
             except Exception:
                 return
         elif t == "reload":
@@ -878,18 +881,28 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
     navigation_task = None
+    action_barrier = False
     navigation_queue = asyncio.Queue(maxsize=32)
 
     async def navigation():
+        nonlocal action_barrier
         while not navigation_queue.empty():
-            message = navigation_queue.get_nowait()
+            message, generation = navigation_queue.get_nowait()
+            if generation != client._main_generation or not _authed(request):
+                continue
             try:
                 await asyncio.wait_for(hub.handle_input(client, message, lambda: _authed(request)), 2.0)
-            except Exception:
-                pass
+            except asyncio.TimeoutError:
+                while not navigation_queue.empty():
+                    navigation_queue.get_nowait()
+                await client.send_json({"t": "err", "u": "Navigation timed out; queued actions discarded"})
+                action_barrier = False
+                return
+        action_barrier = False
 
     def cancel_navigation():
-        nonlocal navigation_task
+        nonlocal navigation_task, action_barrier
+        action_barrier = False
         if navigation_task and not navigation_task.done():
             navigation_task.cancel()
         navigation_task = None
@@ -933,13 +946,16 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     if not _authed(request):
                         await ws.close(code=4401, message=b"signed out")
                         break
-                    if t in ("history", "back", "forward"):
-                        # Polls do not queue; commands execute serially without blocking input.
+                    if t in ("history", "back", "forward") or (action_barrier and t != "focus"):
+                        # Serialize actions behind navigation; polls never accumulate.
                         if t == "history" and navigation_task and not navigation_task.done():
                             continue
                         if navigation_queue.full():
+                            await client.send_json({"t": "err", "u": "Action queue full; action not sent"})
                             continue
-                        navigation_queue.put_nowait(m)
+                        navigation_queue.put_nowait((m, client._main_generation))
+                        if t in ("back", "forward"):
+                            action_barrier = True
                         if not navigation_task or navigation_task.done():
                             navigation_task = asyncio.create_task(navigation())
                     else:

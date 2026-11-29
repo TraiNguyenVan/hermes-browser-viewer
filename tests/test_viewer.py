@@ -465,6 +465,7 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
         class C:
             view = "single"
             _main_at = 0
+            _main_generation = 0
             selected = "T"
             def main_tid(self):
                 return self.selected
@@ -474,6 +475,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
         hub.streams["T"] = st
         fired = []
         async def call(method, sid=None, **params):
+            if method == "Page.navigateToHistoryEntry":
+                fired.append((method, sid, params))
+                return {}
             return {"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}, {"id": 12}]}
         async def fire(method, sid=None, **params):
             fired.append((method, sid, params))
