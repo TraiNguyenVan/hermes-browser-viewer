@@ -237,7 +237,8 @@ class Hub:
         self.br: Optional[aiohttp.ClientWebSocketResponse] = None
         self.clients: set = set()
         self.viewer_new_urls: set = set()
-        self.viewer_new_tabs: set = set()
+        self.viewer_new_tabs: set = set()  # viewer navigation in progress
+        self.viewer_loads: dict = {}  # temporary CDP session -> load future
         self.tabs: Dict[str, Dict[str, Any]] = {}   # target id -> {url, title, idx}; creation order
         self.order: list = []                        # recency, newest last
         self.active: Optional[str] = None
@@ -316,6 +317,26 @@ class Hub:
         if self.br is not None and not self.br.closed:
             await self.br.send_json(msg)
 
+    async def navigate_viewer_tab(self, tid: str, url: str) -> None:
+        session = (await self.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
+        loaded = asyncio.get_running_loop().create_future()
+        self.viewer_loads[session] = loaded
+        self.viewer_new_tabs.add(tid)
+        try:
+            await self.call("Page.enable", session)
+            result = await self.call("Page.navigate", session, url=url)
+            if result.get("errorText"):
+                raise ValueError("navigation failed")
+            try:
+                await asyncio.wait_for(loaded, 10)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            self.viewer_loads.pop(session, None)
+            self.viewer_new_tabs.discard(tid)
+            with contextlib.suppress(Exception):
+                await self.call("Target.detachFromTarget", sessionId=session)
+
     # -- tabs
     def _add_tab(self, tid: str, url: str, title: str) -> None:
         if tid not in self.tabs:
@@ -374,7 +395,11 @@ class Hub:
             asyncio.create_task(self.close())
 
     async def _event(self, ev: Optional[str], p: Dict[str, Any], sid: Optional[str]) -> None:
-        if ev == "Page.screencastFrame":
+        if ev == "Page.loadEventFired" and sid in self.viewer_loads:
+            loaded = self.viewer_loads[sid]
+            if not loaded.done():
+                loaded.set_result(None)
+        elif ev == "Page.screencastFrame":
             st = self.sid_map.get(sid or "")
             if st:
                 self._on_cast_frame(st, p)
@@ -384,7 +409,6 @@ class Hub:
                 self._add_tab(info["targetId"], info.get("url", ""), info.get("title", ""))
                 self._activated = None
                 if info.get("url") in self.viewer_new_urls:
-                    self.viewer_new_tabs.add(info["targetId"])
                     self.order.remove(info["targetId"])
                 else:
                     self._set_active(info["targetId"])
@@ -404,10 +428,7 @@ class Hub:
                 v["url"], v["title"] = url, title
                 self.tabs_dirty.set()
             if url_changed:
-                if tid in self.viewer_new_tabs:
-                    if not url.startswith("about:blank#bv-"):
-                        self.viewer_new_tabs.discard(tid)
-                else:
+                if tid not in self.viewer_new_tabs:
                     self._set_active(tid)
         elif ev == "Target.targetDestroyed":
             tid = p["targetId"]
@@ -908,7 +929,6 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     finally:
                         hub.viewer_new_urls.discard(marker)
                     tid = result["targetId"]
-                    hub.viewer_new_tabs.add(tid)
                     client.new_tab_id = tid
                     hub._add_tab(tid, marker, "")
                     if tid in hub.order:
@@ -933,13 +953,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:
                         raise ValueError("invalid URL")
                     _ = parsed.port
-                    session = (await hub.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
-                    try:
-                        result = await hub.call("Page.navigate", session, url=url)
-                        if result.get("errorText"):
-                            raise ValueError("navigation failed")
-                    finally:
-                        await hub.call("Target.detachFromTarget", sessionId=session)
+                    await hub.navigate_viewer_tab(tid, url)
                     client.new_tab_id = None
                     await client.send_json({"t": "navigated", "tab": tid})
                 except Exception:

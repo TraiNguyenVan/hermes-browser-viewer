@@ -796,6 +796,47 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await b.close_tab(tid)
 
+    async def test_viewer_redirect_and_first_agent_navigation(self):
+        from aiohttp import web
+        app = web.Application()
+        async def redirect(request):
+            raise web.HTTPFound('/final')
+        async def final(request):
+            return web.Response(text='final', content_type='text/html')
+        app.router.add_get('/redirect', redirect)
+        app.router.add_get('/final', final)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with Cdp(self.inst['cdp']) as b, Viewer('t1') as first, Viewer('t1') as second:
+                self.assertTrue(await until(lambda: first.active and second.active, 8))
+                active = second.active
+                await first.send(t='new_tab')
+                self.assertTrue(await until(lambda: any(m.get('t') == 'new_tab' for m in first.msgs), 8))
+                tid = next(m['tab'] for m in first.msgs if m.get('t') == 'new_tab')
+                try:
+                    await first.send(t='navigate', tab=tid, url=f'http://127.0.0.1:{port}/redirect')
+                    self.assertTrue(await until(lambda: any(m.get('t') == 'navigated' for m in first.msgs), 15))
+                    await asyncio.sleep(1.5)
+                    self.assertEqual(second.active, active)
+                    await b.navigate(tid, f'http://127.0.0.1:{port}/final?agent=1')
+                    self.assertTrue(await until(lambda: second.active == tid, 8))
+                finally:
+                    await b.close_tab(tid)
+                await first.send(t='new_tab')
+                self.assertTrue(await until(lambda: sum(m.get('t') == 'new_tab' for m in first.msgs) == 2, 8))
+                tid = [m['tab'] for m in first.msgs if m.get('t') == 'new_tab'][-1]
+                try:
+                    await b.navigate(tid, f'http://127.0.0.1:{port}/final?first=1')
+                    self.assertTrue(await until(lambda: second.active == tid, 8))
+                finally:
+                    await b.close_tab(tid)
+        finally:
+            await runner.cleanup()
+
     async def test_navigate_rejects_existing_tab(self):
         async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:
             tid = await b.new_tab("about:blank")
