@@ -454,7 +454,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             cookies = {}
             headers = {}
         ws = Ws()
-        await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
+        # bv_server may already be imported by another test before the environment is set.
+        with mock.patch.object(bv_server, "AUTH_RECHECK", 0.01):
+            await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
         self.assertTrue(ws.closed and ws.code == 4401, "an error while checking the credential must end the stream")
 
     async def test_history_navigation_uses_selected_tab_and_rechecks_after_query(self):
