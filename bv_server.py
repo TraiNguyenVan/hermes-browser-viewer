@@ -402,8 +402,12 @@ class Hub:
             if url_changed or v["title"] != title:
                 v["url"], v["title"] = url, title
                 self.tabs_dirty.set()
-            if url_changed and tid not in self.viewer_new_tabs:
-                self._set_active(tid)
+            if url_changed:
+                if tid in self.viewer_new_tabs:
+                    if not url.startswith("about:blank#bv-"):
+                        self.viewer_new_tabs.discard(tid)
+                else:
+                    self._set_active(tid)
         elif ev == "Target.targetDestroyed":
             tid = p["targetId"]
             self.viewer_new_tabs.discard(tid)
@@ -920,7 +924,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     await client.send_json({"t": "action_error", "u": "Select the new tab before navigating"})
                     continue
                 try:
-                    if not isinstance(url, str) or len(url) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                    if not isinstance(url, str) or len(url) > 2048 or "\\" in url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
                         raise ValueError("invalid URL")
                     parsed = urlsplit(url)
                     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:

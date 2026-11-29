@@ -555,6 +555,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                         self._save_screenshot(await dev.call("Page.captureScreenshot", sid, format="png"))
                     finally:
                         await dev.call("Target.detachFromTarget", sessionId=sid)
+                await dev.evaluate(vid, "document.getElementById('navcancel').click(); document.getElementById('newtab').click()")
+                self.assertTrue(await dev.evaluate(vid, "!document.getElementById('navform').hidden"))
+                self.assertEqual({t["id"] for t in bv_core.cdp_tabs(self.inst["cdp"])} - before, {created})
                 await dev.evaluate(vid, "document.getElementById('navurl').value='http://127.0.0.1:9391/'; document.getElementById('navform').requestSubmit()")
                 self.assertTrue(await until(lambda: any(t["id"] == created and t["url"].startswith(BASE) for t in bv_core.cdp_tabs(self.inst["cdp"])), 8))
             finally:
@@ -785,6 +788,8 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await until(lambda: any(m.get("t") == "navigated" for m in first.msgs), 8))
                 await asyncio.sleep(1)
                 self.assertEqual(second.active, active)
+                await b.navigate(tid, BASE + "/form")
+                self.assertTrue(await until(lambda: second.active == tid, 8), "later agent navigation must be followed")
                 await second.view(tab=tid)
                 await second.send(t="navigate", tab=tid, url=BASE + "/form")
                 self.assertTrue(await until(lambda: any(m.get("t") == "action_error" for m in second.msgs), 8))
@@ -814,8 +819,10 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertTrue(await until(lambda: v.idx_of(tid) is not None, 5))
                 await v.view(tab=tid)
-                for url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,unsafe"):
+                for url in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,unsafe", "http://example.com\\@evil.com/", "http://exa mple.com/"):
+                    before_errors = sum(m.get("t") == "action_error" for m in v.msgs)
                     await v.send(t="navigate", tab=tid, url=url)
+                    self.assertTrue(await until(lambda: sum(m.get("t") == "action_error" for m in v.msgs) > before_errors, 5), url)
                 await asyncio.sleep(.3)
                 self.assertTrue(next(t["url"] for t in v.tabs if t["id"] == tid).startswith("about:blank"))
                 await v.send(t="navigate", tab=tid, url="http://127.0.0.1:9391/")
