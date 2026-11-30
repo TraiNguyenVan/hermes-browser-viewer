@@ -86,9 +86,11 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         hub = bv_server.Hub('e2e', cdp)
                         await hub.start()
                         import harness_selection
-                        browser_path = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(version['webSocketDebuggerUrl']).path
+                        browser_path = version['webSocketDebuggerUrl']
                         current = await harness_selection.query(path, browser_path)
                         self.assertIn(current, hub.tabs)
+                        self.assertIsNone(await harness_selection.query(path, browser_path.replace('127.0.0.1', '127.0.0.2')))
+                        self.assertIsNone(await harness_selection.query(path, browser_path + '?secret=different'))
                         self.assertIsNone(await harness_selection.query(path, '/devtools/browser/not-this-browser'))
                         for _ in range(50):
                             if hub.active == current:

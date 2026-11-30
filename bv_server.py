@@ -273,7 +273,8 @@ class Hub:
         path = urlparse(ver["webSocketDebuggerUrl"]).path
         if not path.startswith("/devtools/browser/"):
             raise RuntimeError("unexpected CDP websocket path")
-        self.br = await self.http.ws_connect(f"ws://{self.cdp.split('//', 1)[1]}{path}", max_msg_size=2 ** 26)
+        ws_url = f"ws://{self.cdp.split('//', 1)[1]}{path}"
+        self.br = await self.http.ws_connect(ws_url, max_msg_size=2 ** 26)
         initial = [t for t in listing if is_page(t)]          # /json/list is newest first
         for t in reversed(initial):
             self._add_tab(t["id"], t.get("url", ""), t.get("title", ""))
@@ -285,7 +286,7 @@ class Hub:
         socket_path = os.environ.get("BV_HARNESS_SELECTION_SOCKET")
         if self.selection_provider is None and socket_path:
             import harness_selection
-            self.selection_provider = harness_selection.provider(socket_path, path)
+            self.selection_provider = harness_selection.provider(socket_path, ws_url)
         if self.selection_provider is not None:
             self.tasks.append(asyncio.create_task(self._selection_loop()))
 

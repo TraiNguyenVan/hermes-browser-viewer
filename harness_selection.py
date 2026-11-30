@@ -5,10 +5,13 @@ import os
 import socket
 import stat
 
+from cdp_identity import browser_identity
 
-async def query(path, browser_path):
+
+async def query(path, browser_url):
     """Return selected target only from a same-user private Unix socket."""
-    if not hasattr(socket, 'SO_PEERCRED'):
+    identity = browser_identity(browser_url)
+    if identity is None or not hasattr(socket, 'SO_PEERCRED'):
         return None
     try:
         if not os.path.isabs(path) or os.path.normpath(path) != path:
@@ -42,7 +45,7 @@ async def query(path, browser_path):
             if not raw.endswith(b'\n'):
                 return None
             result = json.loads(raw)
-            if not isinstance(result, dict) or result.get('browser_path') != browser_path:
+            if not isinstance(result, dict) or result.get('browser_identity') != identity:
                 return None
             target = result.get('target_id')
             return target if isinstance(target, str) and 0 < len(target) <= 256 else None
@@ -53,10 +56,10 @@ async def query(path, browser_path):
         return None
 
 
-def provider(path, browser_path, interval=0.5):
+def provider(path, browser_url, interval=0.5):
     async def selections(name):
         while True:
-            selected = await query(path, browser_path)
+            selected = await query(path, browser_url)
             if selected:
                 yield selected
             await asyncio.sleep(interval)

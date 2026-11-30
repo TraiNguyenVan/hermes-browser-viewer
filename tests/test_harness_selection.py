@@ -7,6 +7,7 @@ from unittest import mock
 from pathlib import Path
 
 import harness_selection
+from cdp_identity import browser_identity
 
 
 class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
@@ -17,13 +18,13 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
             path = str(Path(d) / "daemon.sock")
             async def reply(reader, writer):
                 await reader.readline()
-                writer.write(b'{"target_id":"tab1","browser_path":"/devtools/browser/one"}\n')
+                writer.write((json.dumps({"target_id": "tab1", "browser_identity": browser_identity("ws://127.0.0.1:9222/devtools/browser/one")}) + "\n").encode())
                 await writer.drain()
                 writer.close()
             server = await asyncio.start_unix_server(reply, path)
             os.chmod(path, 0o600)
             try:
-                self.assertIsNone(await harness_selection.query(str(nested / ".." / "daemon.sock"), "/devtools/browser/one"))
+                self.assertIsNone(await harness_selection.query(str(nested / ".." / "daemon.sock"), "ws://127.0.0.1:9222/devtools/browser/one"))
             finally:
                 server.close()
                 await server.wait_closed()
@@ -40,7 +41,7 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
             os.chmod(path, 0o600)
             os.chmod(d, 0o770)
             try:
-                self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+                self.assertIsNone(await harness_selection.query(path, "ws://127.0.0.1:9222/devtools/browser/one"))
                 await asyncio.sleep(0.01)
                 self.assertFalse(received.is_set())
             finally:
@@ -55,7 +56,7 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
                 if not await reader.readline():
                     writer.close()
                     return
-                writer.write(b'{"target_id":"tab1","browser_path":"/devtools/browser/one"}\n')
+                writer.write((json.dumps({"target_id": "tab1", "browser_identity": browser_identity("ws://127.0.0.1:9222/devtools/browser/one")}) + "\n").encode())
                 await writer.drain()
                 writer.close()
             server = await asyncio.start_unix_server(reply, path)
@@ -68,7 +69,7 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
                 return await connect(*args, **kwargs)
             try:
                 with mock.patch.object(harness_selection.asyncio, "open_unix_connection", side_effect=swap):
-                    self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+                    self.assertIsNone(await harness_selection.query(path, "ws://127.0.0.1:9222/devtools/browser/one"))
             finally:
                 server.close()
                 other.close()
@@ -88,7 +89,7 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
             os.chmod(path, 0o600)
             try:
                 with mock.patch.object(struct, "unpack", return_value=(1, os.geteuid() + 1, 1)):
-                    self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+                    self.assertIsNone(await harness_selection.query(path, "ws://127.0.0.1:9222/devtools/browser/one"))
                 await asyncio.sleep(0.01)
                 self.assertFalse(received.is_set())
             finally:
@@ -101,16 +102,18 @@ class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
             async def reply(reader, writer):
                 request = json.loads(await reader.readline())
                 self.assertEqual(request, {'meta': 'viewer_selection'})
-                writer.write(b'{"target_id":"tab1","browser_path":"/devtools/browser/one"}\n')
+                writer.write((json.dumps({"target_id": "tab1", "browser_identity": browser_identity("ws://127.0.0.1:9222/devtools/browser/one")}) + "\n").encode())
                 await writer.drain()
                 writer.close()
             server = await asyncio.start_unix_server(reply, path)
             os.chmod(path, 0o600)
             try:
-                self.assertEqual(await harness_selection.query(path, '/devtools/browser/one'), 'tab1')
-                self.assertIsNone(await harness_selection.query(path, '/devtools/browser/two'))
+                self.assertEqual(await harness_selection.query(path, 'ws://127.0.0.1:9222/devtools/browser/one'), 'tab1')
+                self.assertIsNone(await harness_selection.query(path, 'ws://127.0.0.1:9222/devtools/browser/two'))
+                for wrong in ('ws://127.0.0.2:9222/devtools/browser/one', 'ws://127.0.0.1:9223/devtools/browser/one', 'wss://127.0.0.1:9222/devtools/browser/one', 'ws://127.0.0.1:9222/devtools/browser/one?secret=x', 'ws://user:pass@127.0.0.1:9222/devtools/browser/one'):
+                    self.assertIsNone(await harness_selection.query(path, wrong))
                 os.chmod(path, 0o666)
-                self.assertIsNone(await harness_selection.query(path, '/devtools/browser/one'))
+                self.assertIsNone(await harness_selection.query(path, 'ws://127.0.0.1:9222/devtools/browser/one'))
             finally:
                 server.close()
                 await server.wait_closed()

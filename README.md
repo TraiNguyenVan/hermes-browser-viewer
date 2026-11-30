@@ -247,3 +247,8 @@ For the Linux harness integration test, install the harness checkout's Python de
 ## License
 
 MIT, see `LICENSE`.
+
+
+### CDP selection identity
+
+Opt-in viewer selection binds to a versioned SHA-256 digest of the actual WebSocket URL: scheme, lowercase host, effective port, browser path, raw userinfo and raw query (including query presence). Credentials and endpoint details are not returned or logged by this selection protocol. The digest is not encryption: low-entropy credentials may be guessed offline by a local socket reader. Access to the private socket remains security-sensitive. Invalid or unsupported URLs fail closed; aliases, differently encoded credentials, and different proxy URLs do not match. Matching URLs establish an endpoint identity, not proof that a proxy routes both connections to the same upstream browser. Proxies must provide stable, exclusive routing for this feature; otherwise do not enable it.
