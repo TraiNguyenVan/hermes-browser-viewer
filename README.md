@@ -227,6 +227,8 @@ What you should know before installing:
 
 Pass `selection_provider` to `bv_server.main()` (or set `app["selection_provider"]` before creating hubs). It is a callable taking a browser instance name and returning an async iterator of CDP target ID strings. Each hub consumes its own iterator and ignores IDs absent from that hub. Valid selections update unpinned viewers immediately; pinned viewers remain pinned. If no provider is configured, or it ends or fails, the existing CDP navigation heuristic remains active. Closing a hub cancels its provider task. No transport is enabled by default.
 
+On Linux, set `BU_VIEWER_SELECTION=1` on the harness daemon and set `BV_HARNESS_SELECTION_SOCKET` to its Unix socket path in the viewer server environment before starting the server. The viewer polls the harness and accepts a selection only if the harness browser path matches the viewer hub's connected browser and the target exists in that hub. The socket must be owned by the viewer's user and have no group/other permissions; Linux peer credentials must report the same user. This is a same-user trust boundary, not protection from malicious processes running as that user. Windows and platforms without `SO_PEERCRED` are unsupported and fail closed. Unavailable, disabled, or mismatched harness selection leaves the normal CDP heuristic active. Selection changes may take roughly 0.5 seconds plus IPC latency.
+
 ## Development
 
 ```bash
