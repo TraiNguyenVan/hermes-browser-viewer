@@ -242,6 +242,8 @@ python3 -m unittest -v tests.test_viewer      # needs aiohttp
 hermes plugins validate . --install-deps      # the catalog gate
 ```
 
+For the Linux harness integration test, install the harness checkout's Python dependencies, put Chromium on `PATH`, and run `python3 -m unittest -v tests.test_harness_e2e`. The harness checkout defaults to sibling `follow-harness`; set `FV_HARNESS_ROOT` to override it. Temporary profiles and the harness socket live under the home directory by default; set `FV_E2E_TMPDIR` to another directory whose ancestors satisfy the trusted-directory rules above. Set `FV_E2E_SCREENSHOT` to preserve the rendered UI screenshot.
+
 ## License
 
 MIT, see `LICENSE`.

@@ -20,15 +20,23 @@ from aiohttp import web
 
 class HarnessE2E(unittest.IsolatedAsyncioTestCase):
     async def test_real_harness_switch_selects_viewer_tab(self):
-        with tempfile.TemporaryDirectory(prefix='fv-', dir=os.environ.get('TMPDIR')) as tmp:
+        # /tmp is world-writable and deliberately rejected by the viewer.
+        with tempfile.TemporaryDirectory(prefix='.fv-e2e-', dir=os.environ.get('FV_E2E_TMPDIR', str(Path.home()))) as tmp:
             env = os.environ.copy()
-            env.update(BH_RUNTIME_DIR=tmp, BH_TMP_DIR=tmp, BU_VIEWER_SELECTION='1', BU_NAME='e2e',
-                       PYTHONPATH='/opt/data/projects/follow-harness/src')
+            harness = Path(os.environ.get('FV_HARNESS_ROOT', Path(__file__).resolve().parents[2] / 'follow-harness'))
+            chromium = shutil.which('chromium') or shutil.which('chromium-browser')
+            self.assertIsNotNone(chromium, 'Chromium not found on PATH')
+            self.assertTrue((harness / 'src/browser_harness').is_dir(), 'Set FV_HARNESS_ROOT to a harness checkout')
+            env.update(BH_HOME=str(Path(tmp) / 'harness-home'), BH_RUNTIME_DIR=tmp, BH_TMP_DIR=tmp,
+                       BU_VIEWER_SELECTION='1', BU_NAME='e2e',
+                       PYTHONPATH=os.pathsep.join(filter(None, (str(harness / 'src'), env.get('PYTHONPATH')))))
+            env.pop('BH_RUNTIME_DIR_SHARED', None)
+            env.pop('BH_TMP_DIR_SHARED', None)
             profile = str(Path(tmp) / 'profile')
             with socket.socket() as s:
                 s.bind(('127.0.0.1', 0))
                 port = s.getsockname()[1]
-            browser = subprocess.Popen(['/opt/data/cache/scratch/bv-bin/chromium', '--headless', '--no-sandbox',
+            browser = subprocess.Popen([chromium, '--headless', '--no-sandbox',
                                         '--disable-gpu', f'--user-data-dir={profile}',
                                         f'--remote-debugging-port={port}', 'about:blank'],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
@@ -81,6 +89,7 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         browser_path = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(version['webSocketDebuggerUrl']).path
                         current = await harness_selection.query(path, browser_path)
                         self.assertIn(current, hub.tabs)
+                        self.assertIsNone(await harness_selection.query(path, '/devtools/browser/not-this-browser'))
                         for _ in range(50):
                             if hub.active == current:
                                 break
@@ -106,7 +115,7 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                             viewer_cdp_port = sock.getsockname()[1]
                         bootstrap = bv_core.new_bootstrap()
                         viewer_url = f'http://127.0.0.1:{viewer_port}/?b={bootstrap}&i=e2e'
-                        viewer_browser = subprocess.Popen(['/opt/data/cache/scratch/bv-bin/chromium', '--headless', '--no-sandbox',
+                        viewer_browser = subprocess.Popen([chromium, '--headless', '--no-sandbox',
                             '--disable-gpu', f'--user-data-dir={tmp}/viewer-profile',
                             f'--remote-debugging-port={viewer_cdp_port}', viewer_url],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
@@ -139,19 +148,31 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(hub.clients), 1)
                         before = state['active']
                         target = next(t for t in hub.tabs if t != current)
-                        await ws.send_json({'id': 3, 'method': 'Target.attachToTarget', 'params': {'targetId': target, 'flatten': True}})
-                        while True:
-                            response = await ws.receive_json()
-                            if response.get('id') == 3:
-                                session = response['result']['sessionId']
-                                break
                         self.assertNotEqual(hub.active, target)
+                        # A session attached by another CDP client cannot authorize selection.
                         reader, writer = await asyncio.open_unix_connection(path)
-                        writer.write((json.dumps({'meta':'set_session', 'session_id':session, 'target_id':target})+'\n').encode())
+                        writer.write((json.dumps({'meta': 'set_session', 'session_id': session,
+                                                  'target_id': target}) + '\n').encode())
                         await writer.drain()
-                        await asyncio.wait_for(reader.readline(), 10)
+                        self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 10))['session_id'], session)
                         writer.close()
                         await writer.wait_closed()
+                        self.assertIsNone(await harness_selection.query(path, browser_path))
+                        await asyncio.sleep(1.2)
+                        self.assertEqual(hub.active, current)
+                        state = await evaluate("({active:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('act')),conn:document.body.dataset.conn})", 250)
+                        self.assertEqual(state['active'], before)
+                        self.assertEqual(state['conn'], 'on')
+                        # The helper attaches through the daemon's own CDP connection;
+                        # a session created on this test's WebSocket has no authority there.
+                        cli = await asyncio.create_subprocess_exec(
+                            sys.executable, '-m', 'browser_harness.run', env=env,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE)
+                        stdout, stderr = await asyncio.wait_for(
+                            cli.communicate(f'switch_tab({target!r})\nprint(current_tab())\n'.encode()), 30)
+                        self.assertEqual(cli.returncode, 0, (stdout, stderr))
+                        self.assertIn(target.encode(), stdout)
                         for _ in range(100):
                             if hub.active == target:
                                 break
@@ -171,7 +192,7 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                             response = await asyncio.wait_for(viewer_ws.receive_json(), 10)
                             if response.get('id') == 500:
                                 break
-                        screenshot = Path(os.environ.get('FV_E2E_SCREENSHOT', '/opt/data/cache/scratch/follow-viewer-e2e.png'))
+                        screenshot = Path(os.environ.get('FV_E2E_SCREENSHOT', str(Path(tmp) / 'viewer.png')))
                         screenshot.write_bytes(base64.b64decode(response['result']['data']))
                         self.assertGreater(screenshot.stat().st_size, 1000)
                         await viewer_ws.close()
