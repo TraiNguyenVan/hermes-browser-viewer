@@ -118,7 +118,10 @@ svg.chev{position:absolute;right:14px;top:50%;width:14px;height:14px;margin-top:
 #newtab{font-size:22px;flex:none}
 #navform:not([hidden]){display:flex;flex:1;min-width:0;gap:8px;align-items:center}
 #navurl{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--on-surface);font:inherit}
-#navform button{cursor:pointer}
+#navform button{appearance:none;border:0;border-radius:999px;padding:0 12px;height:28px;background:transparent;color:var(--on-variant);font:600 12px/1 var(--font);cursor:pointer;flex:none}
+#navform button[type=submit]{background:var(--secondary-c);color:var(--on-secondary-c)}
+#navform button:focus-visible{outline:2px solid var(--on-surface);outline-offset:2px}
+@media (hover:hover){#navform button:hover{background:var(--surface-highest)} #navform button[type=submit]:hover{filter:brightness(.95)}}
 body[data-conn=on] #info:not([data-scheme]) .web,body[data-conn=on] #info[data-scheme=http] .web,body[data-conn=on] #info[data-scheme=https] .lock,
 body[data-conn=wait] .web,body[data-conn=retry] .spin,body[data-conn=off] .off,body[data-conn=out] .out,body[data-conn=err] .err{display:block!important}
 body:not([data-conn=on]) #url::first-letter{text-transform:uppercase}
