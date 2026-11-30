@@ -334,6 +334,23 @@ class FingerprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all('Chromium' in h and 'HeadlessChrome' not in h for h in full), full)
 
 
+class HubTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_falls_back_to_viewer_created_tab(self):
+        import bv_server
+        hub = bv_server.Hub('test', 'http://127.0.0.1')
+        try:
+            hub._add_tab('active', 'about:blank', '')
+            hub.active = 'active'
+            hub._add_tab('viewer-created', 'about:blank', '')
+            hub.order.remove('viewer-created')
+            await hub._event('Target.targetDestroyed', {'targetId': 'active'}, None)
+            self.assertEqual(hub.active, 'viewer-created')
+            await hub._event('Target.targetDestroyed', {'targetId': 'viewer-created'}, None)
+            self.assertIsNone(hub.active)
+        finally:
+            await hub.close()
+
+
 class ViewerTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -547,6 +564,7 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.1)
                 self.assertTrue(await dev.evaluate(vid, "!document.getElementById('navform').hidden"))
+                self.assertTrue(await dev.evaluate(vid, "document.getElementById('info').contains(document.getElementById('navform'))"), 'omnibox must occupy existing address row')
                 self.assertFalse(await dev.evaluate(vid, "document.getElementById('follow').checked"))
                 created_set = {t["id"] for t in bv_core.cdp_tabs(self.inst["cdp"])} - before
                 self.assertEqual(len(created_set), 1)
@@ -557,7 +575,7 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                         self._save_screenshot(await dev.call("Page.captureScreenshot", sid, format="png"))
                     finally:
                         await dev.call("Target.detachFromTarget", sessionId=sid)
-                await dev.evaluate(vid, "document.getElementById('navcancel').click(); document.getElementById('newtab').click()")
+                await dev.evaluate(vid, "document.getElementById('navcancel').click(); document.getElementById('url').click()")
                 self.assertTrue(await dev.evaluate(vid, "!document.getElementById('navform').hidden"))
                 self.assertEqual({t["id"] for t in bv_core.cdp_tabs(self.inst["cdp"])} - before, {created})
                 await dev.evaluate(vid, "document.getElementById('navurl').value='http://127.0.0.1:9391/'; document.getElementById('navform').requestSubmit()")
@@ -566,6 +584,99 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 if created:
                     await page.close_tab(created)
                 await dev.close_tab(vid)
+
+    async def test_existing_tab_address_bar_in_real_viewer(self):
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            long_url = BASE + '/form?value=' + 'x' * 500
+            tid = await page.new_tab(long_url)
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(100):
+                    if await dev.evaluate(vid, f"document.body.dataset.conn === 'on' && [...document.querySelectorAll('.chip')].some(e => e.title === {json.dumps(long_url)})"):
+                        break
+                    await asyncio.sleep(.1)
+                await dev.evaluate(vid, f"[...document.querySelectorAll('.chip')].find(e => e.title === {json.dumps(long_url)}).click(); document.getElementById('url').click()")
+                self.assertEqual(await dev.evaluate(vid, "document.getElementById('navurl').value"), long_url)
+                await dev.evaluate(vid, f"document.getElementById('navurl').value={json.dumps(BASE + '/')}; document.getElementById('navform').requestSubmit()")
+                self.assertTrue(await until(lambda: any(t['id'] == tid and t['url'] == BASE + '/' for t in bv_core.cdp_tabs(self.inst['cdp'])), 8))
+            finally:
+                await page.close_tab(tid)
+                await dev.close_tab(vid)
+
+    async def test_omnibox_search_and_schemeless_in_real_viewer(self):
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            vid = await dev.new_tab(link)
+            created = []
+            try:
+                for _ in range(100):
+                    if await dev.evaluate(vid, "document.body.dataset.conn === 'on'"):
+                        break
+                    await asyncio.sleep(.1)
+                await dev.evaluate(vid, "window.sentNav=[]; const oldSend=WebSocket.prototype.send; WebSocket.prototype.send=function(data){try {const m=JSON.parse(data); if(m.t==='navigate') window.sentNav.push(m.url)} catch(e) {} return oldSend.call(this,data)}")
+                for text, expected in [('cats and dogs', 'https://www.google.com/search?q=cats%20and%20dogs'), ('weather: london', 'https://www.google.com/search?q=weather%3A%20london'), ('example.com/path', 'https://example.com/path')]:
+                    before = {t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])}
+                    await dev.evaluate(vid, "document.getElementById('newtab').click()")
+                    for _ in range(100):
+                        if await dev.evaluate(vid, "!document.getElementById('navform').hidden && document.activeElement.id === 'navurl'"):
+                            break
+                        await asyncio.sleep(.1)
+                    ids = {t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])} - before
+                    self.assertEqual(len(ids), 1)
+                    created.extend(ids)
+                    await dev.evaluate(vid, f"document.getElementById('navurl').value={json.dumps(text)}; document.getElementById('navform').requestSubmit()")
+                    for _ in range(100):
+                        if await dev.evaluate(vid, f"window.sentNav.includes({json.dumps(expected)}) && document.getElementById('navform').hidden"):
+                            break
+                        await asyncio.sleep(.1)
+                    self.assertTrue(await dev.evaluate(vid, f"window.sentNav.includes({json.dumps(expected)}) && document.getElementById('navform').hidden"))
+            finally:
+                for tid in created:
+                    await page.close_tab(tid)
+                await dev.close_tab(vid)
+    async def test_close_tab_multiviewer(self):
+        (link1,) = bv_core.links("t1")
+        (link2,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as browser, Cdp(self.inst2["cdp"]) as dev:
+            one = await dev.new_tab(link1)
+            two = await dev.new_tab(link2)
+            created = None
+            try:
+                async def connected(tid):
+                    for _ in range(100):
+                        if await dev.evaluate(tid, "document.body.dataset.conn === 'on'"):
+                            return
+                        await asyncio.sleep(.1)
+                    self.fail("viewer did not connect")
+                await connected(one)
+                await connected(two)
+                before = {t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])}
+                await dev.evaluate(one, "document.getElementById('newtab').click()")
+                for _ in range(100):
+                    new = {t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])} - before
+                    if new and await dev.evaluate(one, "document.querySelectorAll('.chip-close').length === document.querySelectorAll('.chip').length"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(len(new), 1)
+                created = new.pop()
+                await asyncio.sleep(.4)
+                self.assertGreater(await dev.evaluate(two, "document.querySelectorAll('.chip-close').length"), 1)
+                self.assertTrue(await dev.evaluate(one, "document.querySelector('.chip-close').getAttribute('aria-label').startsWith('Close tab:')"))
+                await dev.evaluate(one, "window.confirm = () => true; Array.from(document.querySelectorAll('.chip')).find(x => x.classList.contains('cur')).querySelector('.chip-close').click()")
+                self.assertTrue(await until(lambda: created not in {t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])}, 8))
+                for _ in range(80):
+                    if await dev.evaluate(one, "document.getElementById('navform').hidden"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(await dev.evaluate(one, "document.getElementById('navform').hidden"))
+                self.assertEqual({t['id'] for t in bv_core.cdp_tabs(self.inst['cdp'])}, before)
+                created = None
+            finally:
+                if created:
+                    await browser.close_tab(created)
+                await dev.close_tab(one)
+                await dev.close_tab(two)
 
     @staticmethod
     def _save_screenshot(result):
@@ -786,6 +897,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(1)
                 self.assertEqual(second.active, active)
+                await second.send(t="navigate", tab=tid, url=BASE + "/?forbidden=1")
+                self.assertTrue(await until(lambda: any(m.get("t") == "action_error" for m in second.msgs), 8))
+                self.assertTrue((await b.evaluate(tid, "location.href")).startswith("about:blank"))
                 await first.send(t="navigate", tab=tid, url=BASE + "/")
                 self.assertTrue(await until(lambda: any(m.get("t") == "navigated" for m in first.msgs), 8))
                 await asyncio.sleep(1)
@@ -793,8 +907,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 await b.navigate(tid, BASE + "/form")
                 self.assertTrue(await until(lambda: second.active == tid, 8), "later agent navigation must be followed")
                 await second.view(tab=tid)
-                await second.send(t="navigate", tab=tid, url=BASE + "/form")
-                self.assertTrue(await until(lambda: any(m.get("t") == "action_error" for m in second.msgs), 8))
+                await second.send(t="navigate", tab=tid, url=BASE + "/?second=1")
+                self.assertTrue(await until(lambda: any(m.get("t") == "navigated" and m.get("tab") == tid for m in second.msgs), 8))
+                self.assertEqual(await b.evaluate(tid, "location.href"), BASE + "/?second=1")
             finally:
                 await b.close_tab(tid)
 
@@ -839,17 +954,35 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runner.cleanup()
 
-    async def test_navigate_rejects_existing_tab(self):
+    async def test_navigate_existing_selected_tab(self):
         async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:
             tid = await b.new_tab("about:blank")
             try:
                 self.assertTrue(await until(lambda: v.idx_of(tid) is not None, 8))
                 await v.view(tab=tid)
                 await v.send(t="navigate", tab=tid, url=BASE + "/")
-                await asyncio.sleep(.7)
-                self.assertEqual(next(t["url"] for t in v.tabs if t["id"] == tid), "about:blank")
+                self.assertTrue(await until(lambda: any(t["id"] == tid and t["url"].startswith(BASE) for t in v.tabs), 8))
             finally:
                 await b.close_tab(tid)
+
+    async def test_navigation_rejects_unselected_tab_and_mosaic(self):
+        async with Cdp(self.inst['cdp']) as b, Viewer('t1') as v:
+            first = await b.new_tab('about:blank')
+            second = await b.new_tab('about:blank')
+            try:
+                self.assertTrue(await until(lambda: v.idx_of(first) is not None and v.idx_of(second) is not None, 8))
+                await v.view(tab=first)
+                await v.send(t='navigate', tab=second, url=BASE + '/')
+                self.assertTrue(await until(lambda: any(m.get('t') == 'action_error' for m in v.msgs), 5))
+                errors = sum(m.get('t') == 'action_error' for m in v.msgs)
+                await v.view(mode='mosaic')
+                await v.send(t='navigate', tab=first, url=BASE + '/')
+                self.assertTrue(await until(lambda: sum(m.get('t') == 'action_error' for m in v.msgs) > errors, 5))
+                self.assertEqual(await b.evaluate(first, 'location.href'), 'about:blank')
+                self.assertEqual(await b.evaluate(second, 'location.href'), 'about:blank')
+            finally:
+                await b.close_tab(first)
+                await b.close_tab(second)
 
     async def test_viewer_new_tab_can_navigate_and_rejects_unsafe_urls(self):
         async with Cdp(self.inst["cdp"]) as b, Viewer("t1") as v:

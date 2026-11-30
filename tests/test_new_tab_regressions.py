@@ -35,10 +35,48 @@ class NewTabRecencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_redirects_remain_suppressed_until_load(self):
         self.hub._add_tab('viewer', 'about:blank#bv-test', '')
-        self.hub.viewer_new_tabs.add('viewer')
+        self.hub.viewer_new_tabs['viewer'] = 1
         for url in ('https://first/', 'https://redirect/', 'https://final/'):
             await self.hub._event('Target.targetInfoChanged', {'targetInfo': {'targetId': 'viewer', 'type': 'page', 'url': url}}, None)
         self.assertEqual(self.hub.active, 'active')
+
+    async def test_concurrent_navigation_suppresses_until_both_finish(self):
+        self.hub._add_tab('viewer', 'https://initial/', '')
+        started = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        count = 0
+
+        async def call(method, sid=None, **params):
+            nonlocal count
+            if method == 'Target.attachToTarget':
+                count += 1
+                return {'sessionId': str(count)}
+            if method == 'Page.navigate':
+                index = int(sid) - 1
+                started[index].set()
+                await release[index].wait()
+                await self.hub._event('Page.loadEventFired', {}, sid)
+            return {}
+
+        self.hub.call = call
+        first = asyncio.create_task(self.hub.navigate_viewer_tab('viewer', 'https://one/'))
+        await started[0].wait()
+        second = asyncio.create_task(self.hub.navigate_viewer_tab('viewer', 'https://two/'))
+        await started[1].wait()
+        release[0].set()
+        await first
+        await self.hub._event('Target.targetInfoChanged', {'targetInfo': {'targetId': 'viewer', 'type': 'page', 'url': 'https://redirect/'}}, None)
+        self.assertEqual(self.hub.active, 'active')
+        release[1].set()
+        await second
+        await self.hub._event('Target.targetInfoChanged', {'targetInfo': {'targetId': 'viewer', 'type': 'page', 'url': 'https://agent/'}}, None)
+        self.assertEqual(self.hub.active, 'viewer')
+
+    async def test_tabs_message_preserves_long_editable_url(self):
+        url = 'https://example.com/?q=' + 'x' * 500
+        self.hub._add_tab('long', url, '')
+        tab = next(t for t in self.hub.tabs_msg()['tabs'] if t['id'] == 'long')
+        self.assertEqual(tab['url'], url)
 
     async def test_successful_navigation_survives_detach_timeout(self):
         async def call(method, sid=None, **params):
@@ -66,9 +104,9 @@ class NewTabRecencyTests(unittest.IsolatedAsyncioTestCase):
             await self.hub.navigate_viewer_tab('viewer', 'https://example.com/')
         self.assertNotIn('viewer', self.hub.viewer_new_tabs)
 
-    async def test_closing_active_ignores_viewer_tab(self):
+    async def test_closing_active_falls_back_to_remaining_viewer_tab(self):
         marker = 'about:blank#bv-test'
         self.hub.viewer_new_urls.add(marker)
         await self.hub._event('Target.targetCreated', {'targetInfo': {'targetId': 'viewer', 'type': 'page', 'url': marker}}, None)
         await self.hub._event('Target.targetDestroyed', {'targetId': 'active'}, None)
-        self.assertIsNone(self.hub.active)
+        self.assertEqual(self.hub.active, 'viewer')
