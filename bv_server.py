@@ -284,9 +284,10 @@ class Hub:
                       asyncio.create_task(self._tabs_loop()), asyncio.create_task(self._snap_loop())]
         await self.call("Target.setDiscoverTargets", discover=True)
         socket_path = os.environ.get("BV_HARNESS_SELECTION_SOCKET")
-        if self.selection_provider is None and socket_path:
+        owner = os.environ.get("BV_HARNESS_SELECTION_OWNER")
+        if self.selection_provider is None and socket_path and owner and owner.strip():
             import harness_selection
-            self.selection_provider = harness_selection.provider(socket_path, ws_url)
+            self.selection_provider = harness_selection.provider(socket_path, ws_url, owner)
         if self.selection_provider is not None:
             self.tasks.append(asyncio.create_task(self._selection_loop()))
 

@@ -8,10 +8,10 @@ import stat
 from cdp_identity import browser_identity
 
 
-async def query(path, browser_url):
+async def query(path, browser_url, owner=None):
     """Return selected target only from a same-user private Unix socket."""
     identity = browser_identity(browser_url)
-    if identity is None or not hasattr(socket, 'SO_PEERCRED'):
+    if identity is None or not isinstance(owner, str) or not owner or not owner.strip() or not hasattr(socket, 'SO_PEERCRED'):
         return None
     try:
         if not os.path.isabs(path) or os.path.normpath(path) != path:
@@ -39,7 +39,7 @@ async def query(path, browser_url):
             _, uid, _ = struct.unpack('3i', peer)
             if uid != os.geteuid():
                 return None
-            writer.write(b'{"meta":"viewer_selection"}\n')
+            writer.write((json.dumps({'meta': 'viewer_selection', 'owner': owner}) + '\n').encode())
             await writer.drain()
             raw = await asyncio.wait_for(reader.readline(), 2)
             if not raw.endswith(b'\n'):
@@ -56,10 +56,10 @@ async def query(path, browser_url):
         return None
 
 
-def provider(path, browser_url, interval=0.5):
+def provider(path, browser_url, owner, interval=0.5):
     async def selections(name):
         while True:
-            selected = await query(path, browser_url)
+            selected = await query(path, browser_url, owner)
             if selected:
                 yield selected
             await asyncio.sleep(interval)

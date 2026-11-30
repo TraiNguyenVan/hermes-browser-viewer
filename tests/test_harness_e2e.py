@@ -48,6 +48,7 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
             os.environ['BROWSER_VIEWER_HOME'] = str(Path(tmp) / 'viewer-home')
             hub = None
             old = os.environ.get('BV_HARNESS_SELECTION_SOCKET')
+            old_owner = os.environ.get('BV_HARNESS_SELECTION_OWNER')
             try:
                 cdp = f'http://127.0.0.1:{port}'
                 async with aiohttp.ClientSession(trust_env=False) as http:
@@ -73,7 +74,7 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         env['BU_CDP_URL'] = cdp
                         daemon = subprocess.Popen([sys.executable, '-m', 'browser_harness.daemon'], env=env,
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        path = str(Path(tmp) / 'bu.sock')
+                        path = str(Path(tmp) / 'bu-e2e.sock')
                         for _ in range(150):
                             if os.path.exists(path):
                                 break
@@ -83,15 +84,34 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.fail('harness daemon did not start')
                         os.environ['BV_HARNESS_SELECTION_SOCKET'] = path
+                        os.environ['BV_HARNESS_SELECTION_OWNER'] = 'alice'
+                        async def request(payload):
+                            reader, writer = await asyncio.open_unix_connection(path)
+                            writer.write((json.dumps(payload) + '\n').encode())
+                            await writer.drain()
+                            result = json.loads(await asyncio.wait_for(reader.readline(), 10))
+                            writer.close()
+                            await writer.wait_closed()
+                            return result
+                        # Select separate tabs using daemon-owned CDP sessions.
+                        async with http.get(cdp + '/json/list') as r:
+                            pages = await r.json()
+                        other = next(p['id'] for p in pages if p['type'] == 'page' and p['id'] != target)
+                        for owner, tid in [('alice', target), ('bob', other)]:
+                            result = await request({'meta': 'switch_tab', 'owner': owner, 'target_id': tid})
+                            self.assertEqual(result.get('target_id'), tid, result)
                         hub = bv_server.Hub('e2e', cdp)
                         await hub.start()
                         import harness_selection
                         browser_path = version['webSocketDebuggerUrl']
-                        current = await harness_selection.query(path, browser_path)
-                        self.assertIn(current, hub.tabs)
-                        self.assertIsNone(await harness_selection.query(path, browser_path.replace('127.0.0.1', '127.0.0.2')))
-                        self.assertIsNone(await harness_selection.query(path, browser_path + '?secret=different'))
-                        self.assertIsNone(await harness_selection.query(path, '/devtools/browser/not-this-browser'))
+                        current = await harness_selection.query(path, browser_path, 'alice')
+                        self.assertEqual(current, target)
+                        self.assertEqual(await harness_selection.query(path, browser_path, 'bob'), other)
+                        for missing in (None, '', 'unknown'):
+                            self.assertIsNone(await harness_selection.query(path, browser_path, missing))
+                        self.assertIsNone(await harness_selection.query(path, browser_path.replace('127.0.0.1', '127.0.0.2'), 'alice'))
+                        self.assertIsNone(await harness_selection.query(path, browser_path + '?secret=different', 'alice'))
+                        self.assertIsNone(await harness_selection.query(path, '/devtools/browser/not-this-browser', 'alice'))
                         for _ in range(50):
                             if hub.active == current:
                                 break
@@ -148,47 +168,41 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.fail(f'viewer did not connect: {state}')
                         self.assertEqual(len(hub.clients), 1)
-                        before = state['active']
-                        target = next(t for t in hub.tabs if t != current)
-                        self.assertNotEqual(hub.active, target)
-                        # A session attached by another CDP client cannot authorize selection.
-                        reader, writer = await asyncio.open_unix_connection(path)
-                        writer.write((json.dumps({'meta': 'set_session', 'session_id': session,
-                                                  'target_id': target}) + '\n').encode())
-                        await writer.drain()
-                        self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 10))['session_id'], session)
-                        writer.close()
-                        await writer.wait_closed()
-                        self.assertIsNone(await harness_selection.query(path, browser_path))
-                        await asyncio.sleep(1.2)
-                        self.assertEqual(hub.active, current)
-                        state = await evaluate("({active:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('act')),conn:document.body.dataset.conn})", 250)
-                        self.assertEqual(state['active'], before)
-                        self.assertEqual(state['conn'], 'on')
-                        # The helper attaches through the daemon's own CDP connection;
-                        # a session created on this test's WebSocket has no authority there.
-                        cli = await asyncio.create_subprocess_exec(
-                            sys.executable, '-m', 'browser_harness.run', env=env,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE)
-                        stdout, stderr = await asyncio.wait_for(
-                            cli.communicate(f'switch_tab({target!r})\nprint(current_tab())\n'.encode()), 30)
-                        self.assertEqual(cli.returncode, 0, (stdout, stderr))
-                        self.assertIn(target.encode(), stdout)
-                        for _ in range(100):
-                            if hub.active == target:
+                        # Pin Alice's current tab in the actual rendered viewer.
+                        alice_index = list(hub.tabs).index(target)
+                        await evaluate(f"document.querySelectorAll('#tabs .chip')[{alice_index}].click()", 250)
+                        for _ in range(50):
+                            if next(iter(hub.clients)).pin == target:
                                 break
                             await asyncio.sleep(.1)
-                        self.assertEqual(hub.active, target)
+                        self.assertEqual(next(iter(hub.clients)).pin, target)
+                        # Bob's selection must not affect Alice. Switch Alice to a fresh tab.
+                        await ws.send_json({'id': 3, 'method': 'Target.createTarget', 'params': {'url': 'data:text/html,<title>Alice next</title>'}})
+                        while True:
+                            response = await ws.receive_json()
+                            if response.get('id') == 3:
+                                break
+                        new_target = response['result']['targetId']
+                        result = await request({'meta': 'switch_tab', 'owner': 'alice', 'target_id': new_target})
+                        self.assertEqual(result.get('target_id'), new_target, result)
                         for n in range(100):
                             state = await evaluate("({active:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('act')), current:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('cur')), conn:document.body.dataset.conn})", 300+n)
-                            if state and state['active'] != before and state['active'] == state['current']:
+                            if hub.active == new_target and state and state['active'] == list(hub.tabs).index(new_target):
                                 break
                             await asyncio.sleep(.1)
                         else:
-                            self.fail(f'rendered viewer did not follow selection: {state}')
+                            self.fail(f'viewer did not follow Alice: {state}')
+                        self.assertEqual(state['current'], alice_index)
                         self.assertEqual(state['conn'], 'on')
-                        self.assertEqual(state['active'], list(hub.tabs).index(target))
+                        self.assertEqual(await harness_selection.query(path, browser_path, 'bob'), other)
+                        # Unpin and ensure the actual viewer displays Alice's selection.
+                        await evaluate("document.querySelector('#follow').click()", 450)
+                        for n in range(50):
+                            state = await evaluate("({active:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('act')), current:[...document.querySelectorAll('#tabs .chip')].findIndex(x=>x.classList.contains('cur'))})", 451+n)
+                            if state['current'] == state['active']:
+                                break
+                            await asyncio.sleep(.1)
+                        self.assertEqual(state['current'], list(hub.tabs).index(new_target))
                         await viewer_ws.send_json({'id': 500, 'method': 'Page.captureScreenshot', 'params': {'format': 'png'}})
                         while True:
                             response = await asyncio.wait_for(viewer_ws.receive_json(), 10)
@@ -203,6 +217,10 @@ class HarnessE2E(unittest.IsolatedAsyncioTestCase):
                     os.environ.pop('BV_HARNESS_SELECTION_SOCKET', None)
                 else:
                     os.environ['BV_HARNESS_SELECTION_SOCKET'] = old
+                if old_owner is None:
+                    os.environ.pop('BV_HARNESS_SELECTION_OWNER', None)
+                else:
+                    os.environ['BV_HARNESS_SELECTION_OWNER'] = old_owner
                 if viewer_ws and not viewer_ws.closed:
                     await viewer_ws.close()
                 if hub:
