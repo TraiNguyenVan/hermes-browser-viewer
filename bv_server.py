@@ -133,6 +133,10 @@ class Client:
     def note_main(self, involuntary: bool = True) -> None:
         """Track the tab this window shows. A change the user did not ask for (agent opened a tab) opens a quiet period."""
         m = self.main_tid() if self.view == "single" else None
+        wanted = self.wanted()
+        for tid in list(self.pending):
+            if tid not in wanted:
+                del self.pending[tid]
         if m != self._main:
             self._main = m
             if involuntary:
@@ -193,11 +197,14 @@ class Client:
                 tid = next(iter(self.pending))
                 w, h, jpg = self.pending.pop(tid)
                 tab = self.hub.tabs.get(tid)
-                if not tab:
+                if not tab or tid not in self.wanted():
                     continue
                 self.fid = (self.fid + 1) & 0xFFFF
                 self.inflight[self.fid] = time.monotonic()
                 async with self.send_lock:
+                    if tid not in self.wanted():
+                        del self.inflight[self.fid]
+                        continue
                     await self.ws.send_bytes(HDR.pack(1, tab["idx"], w, h, self.fid) + jpg)
                 self.sent += 1
                 self.bytes += len(jpg)
@@ -381,7 +388,7 @@ class Hub:
                 self.order.append(tid)
                 self._apply_active()
         except Exception as exc:  # provider failure leaves CDP heuristic running
-            print(f"hub {self.name}: selection provider error {exc!r}", flush=True)
+            print(f"hub {self.name}: selection provider error {type(exc).__name__}", flush=True)
 
     async def _pump(self) -> None:
         try:
@@ -399,7 +406,7 @@ class Hub:
                     continue
                 await self._event(d.get("method"), d.get("params", {}), d.get("sessionId"))
         except Exception as exc:  # noqa: BLE001
-            print(f"hub {self.name}: pump error {exc!r}", flush=True)
+            print(f"hub {self.name}: pump error {type(exc).__name__}", flush=True)
         finally:
             asyncio.create_task(self.close())
 
@@ -473,7 +480,7 @@ class Hub:
             try:
                 await self.reconcile()
             except Exception as exc:  # noqa: BLE001
-                print(f"hub {self.name}: reconcile error {exc!r}", flush=True)
+                print(f"hub {self.name}: reconcile error {type(exc).__name__}", flush=True)
 
     async def _snap_loop(self) -> None:
         while True:
@@ -525,7 +532,7 @@ class Hub:
             else:
                 await self._snap(st)
         except Exception as exc:  # noqa: BLE001
-            print(f"hub {self.name}: start stream failed {exc!r}", flush=True)
+            print(f"hub {self.name}: start stream failed {type(exc).__name__}", flush=True)
             await self._stop_stream(tid)
 
     async def _begin_cast(self, st: Stream) -> None:

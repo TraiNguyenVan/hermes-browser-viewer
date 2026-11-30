@@ -16,6 +16,9 @@ async def query(path, browser_path):
             return None
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path, limit=8192), 2)
         try:
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino, current.st_mode, current.st_uid) != (st.st_dev, st.st_ino, st.st_mode, st.st_uid):
+                return None
             import struct
             peer = writer.get_extra_info('socket').getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             _, uid, _ = struct.unpack('3i', peer)

@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import unittest
 from unittest import mock
 
@@ -36,6 +38,20 @@ class SelectionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(), 1)
         await hub.close()
         await asyncio.wait_for(stopped.wait(), 1)
+
+    async def test_provider_error_does_not_log_exception_text(self):
+        async def provider(name):
+            raise RuntimeError("secret-token-123")
+            yield "unused"
+        hub = bv_server.Hub("x", "http://127.0.0.1:1", provider)
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                await hub._selection_loop()
+            self.assertNotIn("secret-token-123", output.getvalue())
+            self.assertIn("RuntimeError", output.getvalue())
+        finally:
+            await hub.close()
 
     async def test_provider_failure_keeps_cdp_fallback(self):
         async def provider(name):

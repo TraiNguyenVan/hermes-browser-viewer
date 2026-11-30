@@ -5,6 +5,23 @@ import bv_server
 
 
 class SelectionProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selection_discards_stale_pending_frame_for_follower(self):
+        async def provider(name):
+            yield "b"
+        hub = bv_server.Hub("x", "http://127.0.0.1:1", provider)
+        hub._add_tab("a", "", "")
+        hub._add_tab("b", "", "")
+        hub.active = "a"
+        client = bv_server.Client(None, hub)
+        hub.clients.add(client)
+        client.offer("a", (1, 1, b"old"))
+        try:
+            await hub._selection_loop()
+            self.assertNotIn("a", client.pending)
+        finally:
+            hub.clients.clear()
+            await hub.close()
+
     async def test_updates_follow_known_targets_without_overriding_pins(self):
         updates = asyncio.Queue()
 

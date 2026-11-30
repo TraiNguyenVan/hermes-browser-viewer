@@ -3,12 +3,61 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import harness_selection
 
 
 class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replaced_socket_is_rejected_after_connect(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "daemon.sock")
+            replacement = str(Path(d) / "replacement.sock")
+            async def reply(reader, writer):
+                if not await reader.readline():
+                    writer.close()
+                    return
+                writer.write(b'{"target_id":"tab1","browser_path":"/devtools/browser/one"}\n')
+                await writer.drain()
+                writer.close()
+            server = await asyncio.start_unix_server(reply, path)
+            other = await asyncio.start_unix_server(reply, replacement)
+            os.chmod(path, 0o600)
+            os.chmod(replacement, 0o600)
+            connect = asyncio.open_unix_connection
+            async def swap(*args, **kwargs):
+                os.replace(replacement, path)
+                return await connect(*args, **kwargs)
+            try:
+                with mock.patch.object(harness_selection.asyncio, "open_unix_connection", side_effect=swap):
+                    self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+            finally:
+                server.close()
+                other.close()
+                await server.wait_closed()
+                await other.wait_closed()
+
+    async def test_wrong_peer_uid_sends_no_request(self):
+        import struct
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "daemon.sock")
+            received = asyncio.Event()
+            async def reply(reader, writer):
+                if await reader.readline():
+                    received.set()
+                writer.close()
+            server = await asyncio.start_unix_server(reply, path)
+            os.chmod(path, 0o600)
+            try:
+                with mock.patch.object(struct, "unpack", return_value=(1, os.geteuid() + 1, 1)):
+                    self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+                await asyncio.sleep(0.01)
+                self.assertFalse(received.is_set())
+            finally:
+                server.close()
+                await server.wait_closed()
+
     async def test_authenticated_selection_requires_matching_browser(self):
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / 'daemon.sock')
