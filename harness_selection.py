@@ -11,6 +11,18 @@ async def query(path, browser_path):
     if not hasattr(socket, 'SO_PEERCRED'):
         return None
     try:
+        if not os.path.isabs(path) or os.path.normpath(path) != path:
+            return None
+        parent = os.path.dirname(path)
+        while True:
+            directory = os.lstat(parent)
+            if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid not in (0, os.geteuid())
+                    or directory.st_mode & 0o022):
+                return None
+            next_parent = os.path.dirname(parent)
+            if next_parent == parent:
+                break
+            parent = next_parent
         st = os.lstat(path)
         if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
             return None

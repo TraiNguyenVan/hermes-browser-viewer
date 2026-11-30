@@ -10,6 +10,43 @@ import harness_selection
 
 
 class HarnessSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_noncanonical_socket_path_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            nested = Path(d) / "nested"
+            nested.mkdir()
+            path = str(Path(d) / "daemon.sock")
+            async def reply(reader, writer):
+                await reader.readline()
+                writer.write(b'{"target_id":"tab1","browser_path":"/devtools/browser/one"}\n')
+                await writer.drain()
+                writer.close()
+            server = await asyncio.start_unix_server(reply, path)
+            os.chmod(path, 0o600)
+            try:
+                self.assertIsNone(await harness_selection.query(str(nested / ".." / "daemon.sock"), "/devtools/browser/one"))
+            finally:
+                server.close()
+                await server.wait_closed()
+
+    async def test_group_writable_socket_parent_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "daemon.sock")
+            received = asyncio.Event()
+            async def reply(reader, writer):
+                if await reader.readline():
+                    received.set()
+                writer.close()
+            server = await asyncio.start_unix_server(reply, path)
+            os.chmod(path, 0o600)
+            os.chmod(d, 0o770)
+            try:
+                self.assertIsNone(await harness_selection.query(path, "/devtools/browser/one"))
+                await asyncio.sleep(0.01)
+                self.assertFalse(received.is_set())
+            finally:
+                server.close()
+                await server.wait_closed()
+
     async def test_replaced_socket_is_rejected_after_connect(self):
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / "daemon.sock")
