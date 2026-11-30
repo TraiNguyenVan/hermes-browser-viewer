@@ -31,7 +31,10 @@ import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse
-from typing import Any, Dict, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Optional
+
+# Called once per hub; yield target IDs selected for that browser instance.
+SelectionProvider = Callable[[str], AsyncIterator[str]]
 
 import aiohttp
 from aiohttp import web
@@ -230,8 +233,9 @@ class Client:
 class Hub:
     """One browser instance: one CDP connection shared by every viewer window."""
 
-    def __init__(self, name: str, cdp: str):
+    def __init__(self, name: str, cdp: str, selection_provider: Optional[SelectionProvider] = None):
         self.name, self.cdp = name, cdp
+        self.selection_provider = selection_provider
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
         self.br: Optional[aiohttp.ClientWebSocketResponse] = None
         self.clients: set = set()
@@ -271,11 +275,16 @@ class Hub:
         self.tasks = [asyncio.create_task(self._pump()), asyncio.create_task(self._reconciler()),
                       asyncio.create_task(self._tabs_loop()), asyncio.create_task(self._snap_loop())]
         await self.call("Target.setDiscoverTargets", discover=True)
+        if self.selection_provider is not None:
+            self.tasks.append(asyncio.create_task(self._selection_loop()))
 
     async def close(self) -> None:
         if self.closed:
             return
         self.closed = True
+        if self._active_timer:
+            self._active_timer.cancel()
+            self._active_timer = None
         for t in self.tasks:
             t.cancel()
         for tid in list(self.streams):
@@ -350,6 +359,26 @@ class Hub:
                 "tabs": [{"id": t, "idx": v["idx"], "url": v["url"][:300], "title": v["title"][:120]} for t, v in self.tabs.items()]}
 
     # -- background tasks
+    async def _selection_loop(self) -> None:
+        provider = self.selection_provider
+        if provider is None:
+            return
+        try:
+            async for tid in provider(self.name):
+                if self.closed:
+                    break
+                if not isinstance(tid, str) or tid not in self.tabs:
+                    continue
+                # Explicit selections supersede any queued CDP navigation heuristic.
+                if self._active_timer:
+                    self._active_timer.cancel()
+                    self._active_timer = None
+                self.order.remove(tid)
+                self.order.append(tid)
+                self._apply_active()
+        except Exception as exc:  # provider failure leaves CDP heuristic running
+            print(f"hub {self.name}: selection provider error {exc!r}", flush=True)
+
     async def _pump(self) -> None:
         try:
             async for msg in self.br:
@@ -817,7 +846,7 @@ async def get_hub(app: web.Application, name: str) -> Hub:
         inst = bv_core.load_instances().get(name)
         if not inst:
             raise bv_core.ViewerError(f"unknown browser '{name}'")
-        hub = Hub(name, bv_core._loopback_url(inst["cdp"]))
+        hub = Hub(name, bv_core._loopback_url(inst["cdp"]), app.get("selection_provider"))
         try:
             await hub.start()
         except Exception:
@@ -913,7 +942,7 @@ async def idle_watchdog(app: web.Application, idle_minutes: int) -> None:
             return
 
 
-async def main() -> None:
+async def main(selection_provider: Optional[SelectionProvider] = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", action="append", required=True)
     ap.add_argument("--port", type=int, default=bv_core.DEFAULT_SERVER_PORT)
@@ -956,6 +985,7 @@ async def main() -> None:
 
     bv_core.get_token()
     app = web.Application(middlewares=[guard])
+    app["selection_provider"] = selection_provider
     app["allowed_hosts"] = ({h.lower() for h in a.host} | {"localhost"} | {n.lower() for n in a.allow_host}
                             | ({a.tls_name.lower()} if a.tls_name else set()))
     app["token_fn"] = token

@@ -223,6 +223,10 @@ What you should know before installing:
 - `tls` keys must not be passphrase-protected, and on Linux `tailscale cert` needs root or your user set as Tailscale operator (`tailscale set --operator=$USER`, once, as root).
 - Not tested on Windows clients with non-US keyboard layouts beyond AltGr handling.
 
+### Optional selection provider for integrations
+
+Pass `selection_provider` to `bv_server.main()` (or set `app["selection_provider"]` before creating hubs). It is a callable taking a browser instance name and returning an async iterator of CDP target ID strings. Each hub consumes its own iterator and ignores IDs absent from that hub. Valid selections update unpinned viewers immediately; pinned viewers remain pinned. If no provider is configured, or it ends or fails, the existing CDP navigation heuristic remains active. Closing a hub cancels its provider task. No transport is enabled by default.
+
 ## Development
 
 ```bash
