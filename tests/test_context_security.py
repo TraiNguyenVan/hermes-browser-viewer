@@ -35,7 +35,7 @@ class ContextSecurityTests(unittest.IsolatedAsyncioTestCase):
         hub.closed = False
         hub._close_timer = None
         hub.dirty = asyncio.Event()
-        hub.tabs_msg = lambda: {'t': 'tabs'}
+        hub.tabs_msg = lambda *args: {'t': 'tabs'}
         hub.replay = lambda c: None
         entered, release = asyncio.Event(), asyncio.Event()
         actions = []

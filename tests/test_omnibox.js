@@ -10,14 +10,15 @@ function viewer() {
     return elements[id] ||= {id, value: '', hidden: false, dataset: {}, checked: false,
       classList: {add(){}, remove(){}, toggle(){}}, style: {setProperty(){}},
       setCustomValidity(s){this.validationMessage = s}, reportValidity(){}, focus(){}, select(){},
-      getContext(){return {}}, querySelector(){return {textContent:''}}, setAttribute(){},
+      getContext(){return {}}, querySelector(){return {textContent:''}}, querySelectorAll(){return []}, setAttribute(){},
       addEventListener(){}, append(){}, appendChild(){}, remove(){}, click(){this.onclick?.()}};
   }
   const document = {getElementById: element, body: element('body'), addEventListener(){}, createElement(){return element('created')}};
   const context = vm.createContext({document, URL, URLSearchParams, location: {search:'', protocol:'http:', host:'localhost'},
     MutationObserver: class {observe(){}}, matchMedia: () => ({matches:false}),
-    navigator:{}, history:{}, setTimeout, clearTimeout, addEventListener(){}, alert(){}, confirm(){return true},
+    navigator:{}, history:{}, setTimeout, clearTimeout, setInterval(){}, addEventListener(){}, alert(){}, confirm(){return true},
     fetch: () => new Promise(() => {})});
+  context.window = context;
   vm.runInContext(script, context);
   vm.runInContext("ws = {readyState: 1, send: s => sent.push(JSON.parse(s))}; tabs = [{id:'a',url:'about:blank',idx:1},{id:'b',url:'about:blank',idx:2}]; active = 'a';", Object.assign(context, {sent:[]}));
   return {context, elements, run: s => vm.runInContext(s, context), sent: context.sent};
