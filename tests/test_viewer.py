@@ -88,6 +88,21 @@ class ContextTimeoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 1.5)
         client.send_json.assert_awaited_once_with({'t': 'context', 'tab': 'tab', 'request': 42, 'url': ''})
 
+    async def test_copy_returns_selected_text_to_the_viewer(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        hub.call = mock.AsyncMock(return_value={'result': {'value': 'Copied text'}})
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+
+        await hub.handle_input(client, {'t': 'copy', 'tab': 'tab', 'request': 7})
+
+        client.send_json.assert_awaited_once_with(
+            {'t': 'copy', 'tab': 'tab', 'request': 7, 'text': 'Copied text'})
+
 
 class Cdp:
     """Minimal browser-level CDP client used by the tests to drive the page like an agent would."""
@@ -139,10 +154,11 @@ class Cdp:
         await self.call("Page.navigate", sid, url=url)
         await self.call("Target.detachFromTarget", sessionId=sid)
 
-    async def evaluate(self, tid, expr):
+    async def evaluate(self, tid, expr, await_promise=False, user_gesture=False):
         sid = (await self.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
         try:
-            r = await self.call("Runtime.evaluate", sid, expression=expr, returnByValue=True)
+            r = await self.call("Runtime.evaluate", sid, expression=expr, returnByValue=True,
+                                awaitPromise=await_promise, userGesture=user_gesture)
             return r["result"].get("value")
         finally:
             await self.call("Target.detachFromTarget", sessionId=sid)
@@ -547,6 +563,56 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("b=", href, "the one-time token must leave the address bar")
             finally:
                 await b.close_tab(tid)
+
+    async def test_copy_and_paste_buttons_transfer_text_to_and_from_the_page(self):
+        import bv_server
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            target = await page.new_tab(data_url("<p id=copytext>Selected page text</p><input id=dest>"))
+            vid = await dev.new_tab(link)
+            try:
+                await dev.call('Browser.grantPermissions', permissions=['clipboardReadWrite', 'clipboardSanitizedWrite'], origin=BASE)
+                connected = lambda: dev.evaluate(vid, "document.getElementById('st').classList.contains('on')")
+                for _ in range(80):
+                    if await connected():
+                        break
+                    await asyncio.sleep(.15)
+                self.assertTrue(await connected(), "the stream never connected")
+                await dev.evaluate(vid, f"pin={json.dumps(target)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .4)
+                await page.evaluate(target, """(() => {
+                  const r=document.createRange(); r.selectNodeContents(document.getElementById('copytext'));
+                  const s=getSelection(); s.removeAllRanges(); s.addRange(r);
+                })()""")
+                await dev.evaluate(vid, "navigator.clipboard.writeText('Paste payload')")
+                self.assertTrue(await dev.evaluate(vid, "!!document.getElementById('copy') && !document.getElementById('copy').hidden"))
+                self.assertFalse(await dev.evaluate(vid, "document.getElementById('paste').hidden"))
+                if os.environ.get('BV_COPY_PASTE_SCREENSHOT'):
+                    import base64
+                    sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                    try:
+                        shot = await dev.call('Page.captureScreenshot', sid, format='png')
+                        screenshot = Path(os.environ['BV_COPY_PASTE_SCREENSHOT'])
+                        screenshot.parent.mkdir(parents=True, exist_ok=True)
+                        screenshot.write_bytes(base64.b64decode(shot['data']))
+                    finally:
+                        await dev.call('Target.detachFromTarget', sessionId=sid)
+                await dev.evaluate(vid, "document.getElementById('copy').click()", user_gesture=True)
+                for _ in range(30):
+                    if await dev.evaluate(vid, "navigator.clipboard.readText()", await_promise=True) == "Selected page text":
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await dev.evaluate(vid, "navigator.clipboard.readText()", await_promise=True), "Selected page text")
+                await page.evaluate(target, "document.getElementById('dest').focus()")
+                await dev.evaluate(vid, "document.getElementById('paste').click()", user_gesture=True)
+                for _ in range(30):
+                    if await page.evaluate(target, "document.getElementById('dest').value === 'Selected page text'"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await page.evaluate(target, "document.getElementById('dest').value"), "Selected page text", await dev.evaluate(vid, "JSON.stringify({clipboard: navigator.clipboard.readText(),pasteOpen:!document.getElementById('pastebox').hidden,title:document.getElementById('paste').title})", await_promise=True))
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(target)
 
     async def test_paste_button_falls_back_to_a_masked_field_that_reaches_the_page(self):
         import bv_server
@@ -2108,8 +2174,10 @@ class PluginActionTests(unittest.TestCase):
         fake = self.d / "fake-chromium"
         fake.write_text(f'#!/bin/sh\nenv > {out}\nexec {sys.executable} -c "import time; time.sleep(300)" "$@"\n')
         fake.chmod(0o755)
+        old_chromium = os.environ.get("BV_CHROMIUM")
         os.environ["BV_CHROMIUM"] = str(fake)
-        self.addCleanup(os.environ.pop, "BV_CHROMIUM", None)
+        self.addCleanup(lambda: os.environ.__setitem__("BV_CHROMIUM", old_chromium)
+                        if old_chromium is not None else os.environ.pop("BV_CHROMIUM", None))
         old = core.START_TIMEOUT
         core.START_TIMEOUT = 1.0
         self.addCleanup(setattr, core, "START_TIMEOUT", old)

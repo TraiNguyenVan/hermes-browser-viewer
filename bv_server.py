@@ -647,6 +647,23 @@ class Hub:
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
         elif t == "reload":
             await self.fire("Page.reload", sid)
+        elif t == "copy" and not quiet:
+            try:
+                result = await self.call("Runtime.evaluate", sid,
+                                         expression="""(() => { const e=document.activeElement;
+                                           if (e && (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)
+                                               && e.selectionStart !== e.selectionEnd)
+                                             return e.value.slice(e.selectionStart, e.selectionEnd);
+                                           return String(window.getSelection() || ''); })()""", returnByValue=True,
+                                         timeout=500)
+                text = result.get("result", {}).get("value", "")
+                if not isinstance(text, str):
+                    text = ""
+            except Exception:
+                text = ""
+            if c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st or st.sid != sid:
+                return
+            await c.send_json({"t": "copy", "tab": tid, "request": m.get("request"), "text": text[:20000]})
         elif t in ("context", "context_open") and not quiet:
             # Never accept a URL from the viewer: resolve at the clicked page coordinate.
             x, y = num(m.get("x")), num(m.get("y"))
@@ -942,7 +959,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 if context_task and not context_task.done():
                     context_task.cancel()
                 context_task = asyncio.create_task(run_context(m))
-            elif t in ("mouse", "key", "text", "reload", "focus"):
+            elif t in ("mouse", "key", "text", "reload", "focus", "copy"):
                 await hub.handle_input(client, m)
     finally:
         if context_task:
