@@ -103,6 +103,24 @@ class ContextTimeoutTests(unittest.IsolatedAsyncioTestCase):
         client.send_json.assert_awaited_once_with(
             {'t': 'copy', 'tab': 'tab', 'request': 7, 'text': 'Copied text'})
 
+    async def test_copy_limits_text_in_page_before_returning_over_cdp(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        hub.call = mock.AsyncMock(return_value={'result': {'value': 'x' * 25000}})
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+
+        await hub.handle_input(client, {'t': 'copy', 'tab': 'tab', 'request': 8})
+
+        expression = hub.call.await_args.kwargs['expression']
+        self.assertIn('.slice(0, 20000)', expression)
+        message = client.send_json.await_args.args[0]
+        self.assertEqual(len(message['text']), 20000)
+        self.assertIn("return String(window.getSelection() || '').slice(0, 20000)", expression)
+
 
 class Cdp:
     """Minimal browser-level CDP client used by the tests to drive the page like an agent would."""
@@ -610,6 +628,13 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.1)
                 self.assertEqual(await page.evaluate(target, "document.getElementById('dest').value"), "Selected page text", await dev.evaluate(vid, "JSON.stringify({clipboard: navigator.clipboard.readText(),pasteOpen:!document.getElementById('pastebox').hidden,title:document.getElementById('paste').title})", await_promise=True))
+                await dev.evaluate(vid, """Object.defineProperty(navigator.clipboard, 'writeText', {
+                  configurable:true, value:async () => { throw new Error('denied'); }
+                }); document.execCommand = () => false""")
+                failed = await dev.evaluate(vid, "navigator.clipboard.writeText('x').then(()=>false,()=>true)", await_promise=True)
+                self.assertTrue(failed, "test must force the native clipboard API to reject")
+                await dev.evaluate(vid, "onMsg({t:'copy',request:copySeq,tab:tab(),text:'Fallback test'})", await_promise=True)
+                self.assertEqual(await dev.evaluate(vid, "document.getElementById('copy').title"), "Copy unavailable")
             finally:
                 await dev.close_tab(vid)
                 await page.close_tab(target)

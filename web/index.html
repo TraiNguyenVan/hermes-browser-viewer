@@ -297,8 +297,10 @@ async function onMsg(m) {
         field.value = m.text; field.setAttribute('readonly', '');
         field.style.cssText = 'position:fixed;left:-9999px;top:0';
         document.body.appendChild(field); field.select();
-        try { document.execCommand('copy'); $('copy').title = 'Copied'; }
-        catch (_) { $('copy').title = 'Copy unavailable'; }
+        try {
+          if (!document.execCommand('copy')) throw new Error('copy rejected');
+          $('copy').title = 'Copied';
+        } catch (_) { $('copy').title = 'Copy unavailable'; }
         field.remove();
       }
     }

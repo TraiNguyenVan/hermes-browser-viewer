@@ -653,8 +653,8 @@ class Hub:
                                          expression="""(() => { const e=document.activeElement;
                                            if (e && (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)
                                                && e.selectionStart !== e.selectionEnd)
-                                             return e.value.slice(e.selectionStart, e.selectionEnd);
-                                           return String(window.getSelection() || ''); })()""", returnByValue=True,
+                                             return e.value.slice(e.selectionStart, e.selectionEnd).slice(0, 20000);
+                                           return String(window.getSelection() || '').slice(0, 20000); })()""", returnByValue=True,
                                          timeout=500)
                 text = result.get("result", {}).get("value", "")
                 if not isinstance(text, str):
